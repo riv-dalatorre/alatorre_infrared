@@ -7,6 +7,15 @@ import unittest
 from infrared_camera.storage import MediaStore, media_files, stream_path
 
 
+def write_stream(path: str) -> None:
+    """Writes a three-frame raw H.264 stream at path, as the camera records before muxing."""
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=30",
+         "-frames:v", "3", "-c:v", "libx264", "-f", "h264", path],
+        check=True,
+    )
+
+
 class MediaStoreTest(unittest.TestCase):
     def setUp(self) -> None:
         self._sandbox = tempfile.TemporaryDirectory()
@@ -91,11 +100,7 @@ class MediaStoreTest(unittest.TestCase):
     def test_replaces_the_stream_with_an_mp4_when_a_video_is_saved(self) -> None:
         store = MediaStore(self.directory)
         path = store.new_path("mp4")
-        subprocess.run(
-            ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=30",
-             "-frames:v", "3", "-c:v", "libx264", "-f", "h264", stream_path(path)],
-            check=True,
-        )
+        write_stream(stream_path(path))
 
         store.save_video(path)
         store.close()
@@ -103,6 +108,25 @@ class MediaStoreTest(unittest.TestCase):
         with open(path, "rb") as file:
             box_type = file.read(8)[4:]
         self.assertEqual((os.listdir(self.directory), box_type), ([os.path.basename(path)], b"ftyp"))
+
+    def test_deletes_partial_files_when_opened(self) -> None:
+        for name in ("AIR0001.jpg", "AIR0002.jpg.part", "AIR0003.mp4.part"):
+            with open(os.path.join(self.directory, name), "wb"):
+                pass
+
+        MediaStore(self.directory).close()
+
+        self.assertEqual(os.listdir(self.directory), ["AIR0001.jpg"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_muxes_each_stream_left_unmuxed_when_opened(self) -> None:
+        names = ["AIR0001", "AIR0002"]
+        for name in names:
+            write_stream(os.path.join(self.directory, name + ".h264"))
+
+        MediaStore(self.directory).close()
+
+        self.assertEqual(sorted(os.listdir(self.directory)), [name + ".mp4" for name in names])
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
     def test_keeps_the_stream_and_reports_a_failed_write_when_a_video_cannot_be_muxed(self) -> None:

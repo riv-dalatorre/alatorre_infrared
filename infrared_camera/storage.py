@@ -38,7 +38,9 @@ class MediaStore:
     """Hands out AIR#### paths in one directory and finishes photo and video files without blocking the caller.
 
     Numbering continues from the highest AIR number already in the directory, so deleting old
-    files never makes a new one overwrite another.
+    files never makes a new one overwrite another. What an earlier run left unfinished, such as by a
+    power cut or by stopping during a mux, is finished on opening: partial files are deleted and
+    streams muxed.
     """
 
     def __init__(self, directory: str) -> None:
@@ -49,9 +51,10 @@ class MediaStore:
         self._lock = threading.Lock()
         self._pending: Set[str] = set()  # saved paths whose file has not been finished yet
         self._jobs: "queue.SimpleQueue[Optional[_Job]]" = queue.SimpleQueue()
+        self.write_failed = False  # True from a failed write until the next successful one
         self._writer = LoggedThread(target=self._finish_queued, name="media-writer", daemon=True)
         self._writer.start()
-        self.write_failed = False  # True from a failed write until the next successful one
+        self._finish_leftovers()
 
     def new_path(self, extension: str) -> str:
         """Returns the next unused numbered path, with `extension` given without a dot."""
@@ -90,6 +93,17 @@ class MediaStore:
         with self._lock:
             self._pending.add(job.path)
         self._jobs.put(job)
+
+    def _finish_leftovers(self) -> None:
+        """Deletes partial files and queues muxing each stream; one with an MP4 beside it is muxed again,
+        in case that MP4 was cut short."""
+        for name in sorted(os.listdir(self._directory)):
+            path = os.path.join(self._directory, name)
+            if name.startswith("AIR") and name.endswith(".part"):
+                _remove(path)
+            elif _NUMBERED_FILE.match(name) and name.endswith(".h264"):
+                logger.info("Muxing %s, left unmuxed by the last run", name)
+                self.save_video(os.path.splitext(path)[0] + ".mp4")
 
     def _finish_queued(self) -> None:
         for job in iter(self._jobs.get, None):
@@ -133,16 +147,21 @@ class _Job(NamedTuple):
 
 
 def _write(job: _Job, temporary: str) -> None:
+    """Writes job's file at temporary, returning once it is on the card."""
     if job.data is not None:
         with open(temporary, "wb") as file:
             file.write(job.data)
-        return
-    # Niced so muxing, about 3 s of the Pi Zero's CPU whatever the length, never slows the camera.
-    subprocess.run(
-        ["nice", "-n", "19", "ffmpeg", "-loglevel", "error", "-f", "h264", "-r", str(VIDEO_FPS),
-         "-i", stream_path(job.path), "-c", "copy", "-f", "mp4", "-y", temporary],
-        check=True,
-    )
+    else:
+        # Niced so muxing, which took 7 s of the Pi Zero's CPU for a 9 s video, never slows the camera.
+        subprocess.run(
+            ["nice", "-n", "19", "ffmpeg", "-loglevel", "error", "-f", "h264", "-r", str(VIDEO_FPS),
+             "-i", stream_path(job.path), "-c", "copy", "-f", "mp4", "-y", temporary],
+            check=True,
+        )
+    # ext4 can put a rename on the card before the renamed file's data, so a power cut soon after
+    # would leave a short file under its AIR name.
+    with open(temporary, "rb") as file:
+        os.fsync(file.fileno())
 
 
 def _remove(path: str) -> None:
