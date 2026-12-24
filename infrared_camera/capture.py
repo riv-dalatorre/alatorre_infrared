@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 STATUS_INTERVAL = 1.0  # s between status updates when nothing changes, for the free space
 NOTICE_TIME = 3.0  # s an error stays on screen
 LONG_EXPOSURE_US = 1000000  # photos with exposures from this long report exposing_since while they take
+PHOTO_RETRY_TIME = 1.0  # s a held side-port trigger waits after a photo fails before trying again
 _EXTENSIONS = {"jpeg": "jpg", "png": "png"}
 
 
@@ -42,6 +43,7 @@ class CaptureService:
         self._recording_path: Optional[str] = None
         self._recording_since: Optional[float] = None
         self._exposing_since: Optional[float] = None
+        self._photo_failed_at = float("-inf")  # time.monotonic() when a photo last failed
         self._last_capture = ""
         self._notice = ""
         self._notice_until = 0.0
@@ -54,7 +56,7 @@ class CaptureService:
         """Handles events until a QUIT event, then stops any recording."""
         while self._running:
             self._handle_events(events)
-            if self._port_shooting():
+            if self._running and self._port_shooting():
                 self._capture_photo()
             self._publish_status()
         if self._recording_path is not None:
@@ -117,8 +119,9 @@ class CaptureService:
                 self._show_notice("Power err", NOTICE_TIME)
 
     def _port_shooting(self) -> bool:
-        """Whether the side port's trigger is held for repeated photos."""
-        return self._port_connected and self._port_trigger_closed and self._camera.settings.mode == PHOTO
+        """Whether the side port's trigger is held for repeated photos, and the last one didn't just fail."""
+        return (self._port_connected and self._port_trigger_closed and self._camera.settings.mode == PHOTO
+                and time.monotonic() - self._photo_failed_at >= PHOTO_RETRY_TIME)
 
     def _trigger(self) -> Optional[str]:
         """Takes a photo, or starts or stops recording; returns the path of a file it started."""
@@ -139,6 +142,7 @@ class CaptureService:
         except CameraError as error:
             logger.error("Photo failed: %s", error)
             self._show_notice("Photo err", NOTICE_TIME)
+            self._photo_failed_at = time.monotonic()
             return None
         finally:
             self._exposing_since = None
