@@ -107,7 +107,10 @@ class PhotoLoader:
         self._failed.clear()
         self._wanted = None
         if self._executor is not None:
-            self._executor.submit(_forget)
+            try:
+                self._executor.submit(_forget)
+            except BrokenProcessPool:  # the worker died while idle, so holds no memory to free
+                self._executor = None
 
     def close(self) -> None:
         """Ends the worker process once any render under way has finished."""
@@ -157,10 +160,15 @@ class PhotoLoader:
         if self._running is not None or self._wanted is None:
             return
         job, self._wanted = self._wanted, None
-        if self._executor is None:
-            self._executor = concurrent.futures.ProcessPoolExecutor(
-                max_workers=1, mp_context=multiprocessing.get_context("spawn"),
-                initializer=os.nice, initargs=(_WORKER_NICENESS,))
+        if self._executor is not None:
+            try:
+                self._running = (job, self._executor.submit(_render, job.path, job.region, job.zoom, self._size))
+                return
+            except BrokenProcessPool:  # the worker died while idle, such as killed for memory
+                logger.error("Photo worker stopped while idle")
+        self._executor = concurrent.futures.ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+            initializer=os.nice, initargs=(_WORKER_NICENESS,))
         self._running = (job, self._executor.submit(_render, job.path, job.region, job.zoom, self._size))
 
     def _approximation(self, path: str, zoom: int, region: Region,

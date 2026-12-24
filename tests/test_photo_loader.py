@@ -1,5 +1,7 @@
 import io
+import multiprocessing
 import os
+import signal
 import struct
 import tempfile
 import time
@@ -8,19 +10,28 @@ from typing import Tuple
 
 from PIL import Image
 
-from infrared_camera.photo_loader import PhotoLoader, embedded_thumbnail
+from infrared_camera.photo_loader import CENTRE, PhotoLoader, embedded_thumbnail
 
 THUMBNAIL_SIZE = (16, 12)
 PHOTO_SIZE = (400, 300)
 BOX = (40, 30)
 QUARTERS = {(0, 0): (255, 0, 0), (1, 0): (0, 255, 0), (0, 1): (0, 0, 255), (1, 1): (255, 255, 255)}  # by (column, row)
 RENDER_TIMEOUT = 30.0  # s, mostly starting the worker process
+WORKER_DEATH_NOTICE = 0.5  # s for a process pool to mark itself broken once its worker is gone
 
 
 def encoded(image: Image.Image, image_format: str) -> bytes:
     stream = io.BytesIO()
     image.save(stream, image_format)
     return stream.getvalue()
+
+
+def kill_worker_process() -> None:
+    """Kills the loader's worker process, as the out-of-memory killer would, and gives its pool time to notice."""
+    for child in multiprocessing.active_children():
+        os.kill(child.pid, signal.SIGKILL)
+        child.join()
+    time.sleep(WORKER_DEATH_NOTICE)
 
 
 def jpeg_with_thumbnail(thumbnail: Image.Image) -> bytes:
@@ -100,6 +111,21 @@ class PhotoLoaderTest(unittest.TestCase):
         _, loading = self._loader.view(self._path, 4, (0.4375, 0.375))
 
         self.assertFalse(loading)
+
+    def test_finishes_the_next_render_when_the_worker_process_died_while_idle(self) -> None:
+        self.settled_view(2, CENTRE)
+        kill_worker_process()
+
+        self.settled_view(4, CENTRE)
+        _, loading = self._loader.view(self._path, 4, CENTRE)
+
+        self.assertFalse(loading)
+
+    def test_releases_its_memory_when_the_worker_process_died_while_idle(self) -> None:
+        self.settled_view(2, CENTRE)
+        kill_worker_process()
+
+        self._loader.release()
 
 
 if __name__ == "__main__":
