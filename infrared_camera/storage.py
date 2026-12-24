@@ -17,6 +17,13 @@ logger = logging.getLogger(__name__)
 MEDIA_DIR = os.path.expanduser("~/DCIM")
 _NUMBERED_FILE = re.compile(r"^AIR(\d+)\.\w+$")
 _FINISHED_EXTENSIONS = (".jpg", ".png", ".mp4")  # a video's .h264 is only there until muxed, or if muxing failed
+# Bytes of photos waiting to be written before saving another waits for room: a few 12 MP photos,
+# of the ~140 MB of memory the Pi Zero has free.
+_QUEUED_PHOTO_BYTES = 40 * 10 ** 6
+# A mux is given up after _MUX_TIMEOUT plus _MUX_TIME_PER_MB for each MB of stream: about four times
+# the 15 s a 13 MB stream took on the Pi.
+_MUX_TIMEOUT = 60.0  # s
+_MUX_TIME_PER_MB = 5.0  # s
 
 
 def media_files(directory: str) -> List[str]:
@@ -35,12 +42,13 @@ def stream_path(path: str) -> str:
 
 
 class MediaStore:
-    """Hands out AIR#### paths in one directory and finishes photo and video files without blocking the caller.
+    """Hands out AIR#### paths in one directory and finishes photo and video files in the background.
 
-    Numbering continues from the highest AIR number already in the directory, so deleting old
-    files never makes a new one overwrite another. What an earlier run left unfinished, such as by a
-    power cut or by stopping during a mux, is finished on opening: partial files are deleted and
-    streams muxed.
+    Photos are written as they come, and videos muxed on a thread of their own, so a photo never
+    waits for a mux, which can take minutes. Numbering continues from the highest AIR number already
+    in the directory, so deleting old files never makes a new one overwrite another. What an earlier
+    run left unfinished, such as by a power cut or by stopping during a mux, is finished on opening:
+    partial files are deleted and streams muxed.
     """
 
     def __init__(self, directory: str) -> None:
@@ -50,10 +58,15 @@ class MediaStore:
         self._last_number = max(numbers, default=0)
         self._lock = threading.Lock()
         self._pending: Set[str] = set()  # saved paths whose file has not been finished yet
-        self._jobs: "queue.SimpleQueue[Optional[_Job]]" = queue.SimpleQueue()
+        self._room = threading.Condition()  # notified as queued photos are written
+        self._queued_photo_bytes = 0
+        self._photos: "queue.SimpleQueue[Optional[_Job]]" = queue.SimpleQueue()
+        self._videos: "queue.SimpleQueue[Optional[_Job]]" = queue.SimpleQueue()
         self.write_failed = False  # True from a failed write until the next successful one
-        self._writer = LoggedThread(target=self._finish_queued, name="media-writer", daemon=True)
-        self._writer.start()
+        self._writers = [LoggedThread(target=self._finish_queued, args=(jobs,), name=name, daemon=True)
+                         for jobs, name in ((self._photos, "photo-writer"), (self._videos, "video-muxer"))]
+        for writer in self._writers:
+            writer.start()
         self._finish_leftovers()
 
     def new_path(self, extension: str) -> str:
@@ -62,7 +75,11 @@ class MediaStore:
         return os.path.join(self._directory, "AIR%04d.%s" % (self._last_number, extension))
 
     def save(self, path: str, data: bytes) -> None:
-        """Queues data to be written to path and returns at once."""
+        """Queues data to be written to path and returns: at once, unless _QUEUED_PHOTO_BYTES of photos
+        are already waiting, as when photos come faster than the card takes them; then once there is room."""
+        with self._room:
+            self._room.wait_for(lambda: self._queued_photo_bytes < _QUEUED_PHOTO_BYTES)
+            self._queued_photo_bytes += len(data)
         self._queue(_Job(path, data))
 
     def save_video(self, path: str) -> None:
@@ -86,13 +103,15 @@ class MediaStore:
 
     def close(self) -> None:
         """Finishes the queued files."""
-        self._jobs.put(None)
-        self._writer.join()
+        for jobs in (self._photos, self._videos):
+            jobs.put(None)
+        for writer in self._writers:
+            writer.join()
 
     def _queue(self, job: _Job) -> None:
         with self._lock:
             self._pending.add(job.path)
-        self._jobs.put(job)
+        (self._videos if job.data is None else self._photos).put(job)
 
     def _finish_leftovers(self) -> None:
         """Deletes partial files and queues muxing each stream; one with an MP4 beside it is muxed again,
@@ -105,9 +124,14 @@ class MediaStore:
                 logger.info("Muxing %s, left unmuxed by the last run", name)
                 self.save_video(os.path.splitext(path)[0] + ".mp4")
 
-    def _finish_queued(self) -> None:
-        for job in iter(self._jobs.get, None):
+    def _finish_queued(self, jobs: "queue.SimpleQueue[Optional[_Job]]") -> None:
+        for job in iter(jobs.get, None):
             self._finish(job)
+            if job.data is not None:
+                with self._room:
+                    self._queued_photo_bytes -= len(job.data)
+                    self._room.notify_all()
+            del job  # or the last photo's data stays in memory while waiting for the next
 
     def _finish(self, job: _Job) -> None:
         """Writes job's file unless it is discarded, then deletes a video's stream unless muxing failed."""
@@ -119,7 +143,7 @@ class MediaStore:
         if not discarded:
             try:
                 _write(job, temporary)
-            except (OSError, subprocess.CalledProcessError) as error:
+            except (OSError, subprocess.SubprocessError) as error:  # such as ffmpeg failing or timing out
                 failure = error
         with self._lock:
             # Checked again: discard() may have been called while the file was being written.
@@ -152,11 +176,13 @@ def _write(job: _Job, temporary: str) -> None:
         with open(temporary, "wb") as file:
             file.write(job.data)
     else:
+        stream = stream_path(job.path)
         # Niced so muxing, which took 7 s of the Pi Zero's CPU for a 9 s video, never slows the camera.
         subprocess.run(
             ["nice", "-n", "19", "ffmpeg", "-loglevel", "error", "-f", "h264", "-r", str(VIDEO_FPS),
-             "-i", stream_path(job.path), "-c", "copy", "-f", "mp4", "-y", temporary],
+             "-i", stream, "-c", "copy", "-f", "mp4", "-y", temporary],
             check=True,
+            timeout=_MUX_TIMEOUT + os.path.getsize(stream) / 10 ** 6 * _MUX_TIME_PER_MB,
         )
     # ext4 can put a rename on the card before the renamed file's data, so a power cut soon after
     # would leave a short file under its AIR name.

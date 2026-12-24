@@ -2,9 +2,36 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
+from infrared_camera import storage
 from infrared_camera.storage import MediaStore, media_files, stream_path
+
+FAKE_FFMPEG = """#!/bin/sh
+# Stands in for ffmpeg: marks itself started, waits for a release file beside it, then writes its last argument.
+touch "$0.started"
+while [ ! -e "$0.released" ]; do sleep 0.01; done
+for output; do :; done
+echo muxed > "$output"
+"""
+WAIT_TIMEOUT = 10.0  # s for a file to appear
+SAVE_WAIT = 0.2  # s save() is given to return if it does not wait for room
+
+
+def appears(path: str) -> bool:
+    """Waits up to WAIT_TIMEOUT for path to exist and returns whether it does."""
+    deadline = time.monotonic() + WAIT_TIMEOUT
+    while not os.path.exists(path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return os.path.exists(path)
+
+
+def write_bytes(path: str, data: bytes) -> None:
+    with open(path, "wb") as file:
+        file.write(data)
 
 
 def write_stream(path: str) -> None:
@@ -23,6 +50,18 @@ class MediaStoreTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._sandbox.cleanup()
+
+    def use_fake_ffmpeg(self) -> str:
+        """Puts FAKE_FFMPEG first on PATH for the rest of the test and returns its path."""
+        tools = tempfile.TemporaryDirectory()
+        self.addCleanup(tools.cleanup)
+        ffmpeg = os.path.join(tools.name, "ffmpeg")
+        write_bytes(ffmpeg, FAKE_FFMPEG.encode())
+        os.chmod(ffmpeg, 0o700)
+        path_patch = mock.patch.dict(os.environ, {"PATH": tools.name + os.pathsep + os.environ["PATH"]})
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
+        return ffmpeg
 
     def test_numbers_after_the_highest_existing_file_when_earlier_ones_were_deleted(self) -> None:
         for name in ("AIR0002.jpg", "AIR0007.png", "AIR0005.mp4", "notes.txt"):
@@ -142,6 +181,51 @@ class MediaStoreTest(unittest.TestCase):
             (os.listdir(self.directory), store.write_failed),
             ([os.path.basename(stream_path(path))], True),
         )
+
+    def test_writes_a_photo_while_a_video_is_being_muxed(self) -> None:
+        ffmpeg = self.use_fake_ffmpeg()
+        store = MediaStore(self.directory)
+        video, photo = store.new_path("mp4"), store.new_path("jpg")
+        write_bytes(stream_path(video), b"stream")
+        store.save_video(video)
+        self.assertTrue(appears(ffmpeg + ".started"))
+
+        store.save(photo, b"photo")
+        written = appears(photo)
+        write_bytes(ffmpeg + ".released", b"")
+        store.close()
+
+        self.assertTrue(written)
+
+    def test_waits_for_room_when_saving_while_too_many_photos_wait_to_be_written(self) -> None:
+        card_ready = threading.Event()
+        store = MediaStore(self.directory)
+        data = b"photo"
+        with mock.patch.object(storage, "_QUEUED_PHOTO_BYTES", len(data)), \
+                mock.patch("os.fsync", side_effect=lambda descriptor: card_ready.wait()):
+            store.save(store.new_path("jpg"), data)
+            saving = threading.Thread(target=store.save, args=(store.new_path("jpg"), data))
+
+            saving.start()
+            saving.join(SAVE_WAIT)
+            waited = saving.is_alive()
+            card_ready.set()
+            saving.join()
+            store.close()
+
+        self.assertTrue(waited)
+
+    def test_keeps_the_stream_when_muxing_a_video_takes_too_long(self) -> None:
+        self.use_fake_ffmpeg()
+        store = MediaStore(self.directory)
+        path = store.new_path("mp4")
+        write_bytes(stream_path(path), b"stream")
+
+        with mock.patch.object(storage, "_MUX_TIMEOUT", 0.5):
+            store.save_video(path)
+            store.close()
+
+        self.assertEqual(os.listdir(self.directory), [os.path.basename(stream_path(path))])
 
 
 class MediaFilesTest(unittest.TestCase):
