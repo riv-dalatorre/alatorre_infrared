@@ -132,6 +132,9 @@ class PhotoLoader:
         except BrokenProcessPool:
             logger.error("Photo worker stopped while rendering %s", job.path)
             self._executor = None  # started again for the next render
+            # Not tried again until playback reopens: rendering it, such as by running out of memory, may be
+            # what stopped the worker, and a new one takes seconds to start.
+            self._failed.add(job.path)
         # Pillow raises SyntaxError for some corrupt files, such as a PNG chunk with the wrong length.
         except (OSError, ValueError, MemoryError, SyntaxError, Image.DecompressionBombError) as error:
             logger.warning("Cannot render %s: %s", job.path, error)
@@ -224,14 +227,19 @@ _decoded: Optional[Tuple[str, Image.Image]] = None
 def _render(path: str, region: Region, zoom: int, size: Tuple[int, int]) -> Image.Image:
     """Runs in the worker process: returns region of path at zoom times the scale that fits it all in size."""
     global _decoded
-    with Image.open(path) as image:
+    # The file rather than the image is closed on leaving: closing the image would free the pixels kept.
+    with open(path, "rb") as file:
+        image = Image.open(file)
         fitted = _fit_size(image.size, size)
         scaled = (fitted[0] * zoom, fitted[1] * zoom)  # the whole photo's size at this zoom
         if _decoded is None or _decoded[0] != path or _decoded[1].size[0] < min(image.size[0], scaled[0]):
             _decoded = None  # frees the last photo before decoding the next
             # JPEGs decode at the smallest of 1/8, 1/4, 1/2 or full scale that is still big enough.
             image.draft("RGB", scaled)
-            _decoded = (path, image.convert("RGB"))
+            image.load()
+            # Kept as decoded where it can be: converting copies even to the same mode, which took a
+            # 12 MP photo's peak from 58 MB to 104 MB on the Pi.
+            _decoded = (path, image if image.mode == "RGB" else image.convert("RGB"))
     decoded = _decoded[1]
     left, top, right, bottom = region
     box = (left * decoded.size[0], top * decoded.size[1], right * decoded.size[0], bottom * decoded.size[1])

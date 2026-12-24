@@ -137,6 +137,14 @@ class PhotoLoaderTest(unittest.TestCase):
 
         self.assertFalse(loading)
 
+    def test_stops_loading_a_photo_when_the_worker_process_died_rendering_it(self) -> None:
+        self._loader.view(self._path, 2, CENTRE)
+        kill_worker_process()
+
+        _, loading = self._loader.view(self._path, 2, CENTRE)
+
+        self.assertFalse(loading)
+
     def test_releases_its_memory_when_the_worker_process_died_while_idle(self) -> None:
         self.settled_view(2, CENTRE)
         kill_worker_process()
