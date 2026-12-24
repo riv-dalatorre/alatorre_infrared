@@ -180,8 +180,8 @@ class Camera:
             self._allow_long_frames(shutter_us > 1000000 // VIEWFINDER_FPS)
         self._picamera.shutter_speed = shutter_us
         # A long-exposure photo waits for the preview's frame to end, then takes its own: measured 14 s for
-        # a 5 s exposure. picamera gives up on any photo after its CAPTURE_TIMEOUT, 60 s.
-        self._picamera.CAPTURE_TIMEOUT = max(picamera.PiCamera.CAPTURE_TIMEOUT, 3 * shutter_us / 1000000 + 10)
+        # a 5 s exposure and 186 s for a 60 s one. picamera gives up on any photo after its CAPTURE_TIMEOUT, 60 s.
+        self._picamera.CAPTURE_TIMEOUT = max(picamera.PiCamera.CAPTURE_TIMEOUT, 4 * shutter_us / 1000000 + 10)
         # ISO 100 is unity gain; ISO 1600 reaches the sensor's 16x analog ceiling. Gains of 0 hand
         # control back to automatic exposure.
         self._set_gain(_ANALOG_GAIN, self._settings.iso / 100)
