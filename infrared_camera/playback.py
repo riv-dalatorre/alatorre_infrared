@@ -64,6 +64,7 @@ class Playback:
         self._files = media_files(self._directory)
         self._scroll.jump(max(0, len(self._files) - 1))
         self._mode = _Mode.BROWSE
+        logger.info("Playback opened, %d files", len(self._files))
 
     def close(self) -> None:
         """Stops any video and frees the memory photos take."""
@@ -120,6 +121,7 @@ class Playback:
             if path is None:
                 return False
             if not _is_video(path):
+                logger.info("Opened %s", os.path.basename(path))
                 self._mode = _Mode.PHOTO
                 self._zoom_index = 0
                 self._turning = _Turning.ZOOM
@@ -128,20 +130,23 @@ class Playback:
                 player = self._player_for(path)
                 if player is not None:
                     self._mode = _Mode.VIDEO
-                    player.toggle(now)
+                    self._toggle_video(now)
         elif self._mode is _Mode.PHOTO:
             if PHOTO_ZOOMS[self._zoom_index] == 1:
+                logger.info("Back to browsing")
                 self._mode = _Mode.BROWSE
             else:
                 self._turning = _next_turning(self._turning)
+                logger.info("Turning: %s at %dx", self._turning.value, PHOTO_ZOOMS[self._zoom_index])
         elif self._player is not None:
-            self._player.toggle(now)
+            self._toggle_video(now)
         return True
 
     def back(self) -> bool:
         """Acts on a long press: goes back from a photo or video to browsing; returns False if already browsing."""
         if self._mode is _Mode.BROWSE:
             return False
+        logger.info("Back to browsing")
         self.pause()
         self._mode = _Mode.BROWSE
         return True
@@ -175,6 +180,12 @@ class Playback:
             view = self._browse_view(path, now, recording)
         self._loading = view.loading
         return view
+
+    def _toggle_video(self, now: float) -> None:
+        player = self._player
+        player.toggle(now)
+        logger.info("%s %s at %s", "Playing" if player.playing else "Paused", os.path.basename(self._player_path),
+                    _time_label(player.position / player.frame_rate, tenths=True))
 
     def _turn_photo(self, detents: int) -> None:
         if self._turning is _Turning.ZOOM:

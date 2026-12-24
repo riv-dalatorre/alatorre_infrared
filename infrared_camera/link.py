@@ -18,6 +18,7 @@ from typing import Any, Optional
 import numpy
 
 from .events import Event, EventKind
+from .logs import LoggedThread
 from .settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -78,8 +79,8 @@ class UiConnection:
         self._status_sent = True
         self._frame: Optional[numpy.ndarray] = None
         self._frame_time = 0.0
-        threading.Thread(target=self._receive, name="ui-receiver", daemon=True).start()
-        threading.Thread(target=self._send, name="ui-sender", daemon=True).start()
+        LoggedThread(target=self._receive, name="ui-receiver", daemon=True).start()
+        LoggedThread(target=self._send, name="ui-sender", daemon=True).start()
 
     def send_status(self, status: CaptureStatus) -> None:
         with self._changed:
@@ -147,7 +148,7 @@ class CaptureConnection:
         self._events = events
         self._lock = threading.Lock()
         self._connection: Optional[Connection] = None
-        threading.Thread(target=self._run, name="capture-link", daemon=True).start()
+        LoggedThread(target=self._run, name="capture-link", daemon=True).start()
 
     def send(self, command: Command, argument: Any = None) -> None:
         """Sends a command; it is dropped while the capture service is not connected."""

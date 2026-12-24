@@ -15,6 +15,7 @@ from .capture import CaptureService
 from .controls import SidePort
 from .events import Event, EventKind
 from .link import PREVIEW_BOX, UiConnection
+from .logs import start_logging
 from .settings import SettingsFile
 from .storage import MEDIA_DIR, MediaStore
 
@@ -24,7 +25,7 @@ SETTINGS_PATH = os.path.expanduser("~/.config/infrared-camera/settings.json")
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    start_logging("capture")
     events: "queue.SimpleQueue[Event]" = queue.SimpleQueue()
 
     def request_quit(signal_number: int, frame: Optional[FrameType]) -> None:

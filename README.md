@@ -74,7 +74,11 @@ Settings persist in `~/.config/infrared-camera/settings.json`.
 
 ## Logs and tests
 
+What was done on the camera, and any errors, go to `logs/capture.log` and `logs/ui.log` in this
+checkout, rotated by size. The journal has the same lines but loses them at power-off.
+
 ```sh
+tail -f logs/capture.log logs/ui.log
 journalctl -u infrared-capture -u infrared-ui -f
 python3 -m unittest
 ```

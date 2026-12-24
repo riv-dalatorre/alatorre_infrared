@@ -13,6 +13,7 @@ from .controls import Knob
 from .display import Display
 from .events import Event, EventKind
 from .link import CaptureConnection
+from .logs import start_logging
 from .screen import RED, Screen
 from .ui import Ui
 
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    start_logging("ui")
     events: "queue.SimpleQueue[Event]" = queue.SimpleQueue()
 
     def request_quit(signal_number: int, frame: Optional[FrameType]) -> None:

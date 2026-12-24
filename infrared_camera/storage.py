@@ -9,6 +9,7 @@ import subprocess
 import threading
 from typing import List, NamedTuple, Optional, Set
 
+from .logs import LoggedThread
 from .settings import VIDEO_FPS
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ class MediaStore:
         self._lock = threading.Lock()
         self._pending: Set[str] = set()  # saved paths whose file has not been finished yet
         self._jobs: "queue.SimpleQueue[Optional[_Job]]" = queue.SimpleQueue()
-        self._writer = threading.Thread(target=self._finish_queued, name="media-writer", daemon=True)
+        self._writer = LoggedThread(target=self._finish_queued, name="media-writer", daemon=True)
         self._writer.start()
         self.write_failed = False  # True from a failed write until the next successful one
 

@@ -137,7 +137,7 @@ class Ui:
             while self._running:
                 self._handle_events(events)
                 if self._timed_out(time.monotonic()):
-                    self._close_menu()
+                    self._close_menu("timed out")
                 self._render_when_due()
         finally:
             self._playback.shutdown()
@@ -172,7 +172,7 @@ class Ui:
             self._status = None
             self._requested = None
             self._frame = None
-            self._close_menu()
+            self._close_menu("capture service disconnected")
         elif event.kind is EventKind.QUIT:
             self._running = False
         elif self._status is None:
@@ -189,7 +189,7 @@ class Ui:
         elif status.last_capture and status.last_capture != self._status.last_capture:
             self._capture_time = time.monotonic()
             if self._view in (_View.PLAYBACK, _View.DELETE):
-                self._close_menu()  # the side port took a photo or started recording: show it happening
+                self._close_menu("side port capture")  # show it happening
         self._status = status
         if status.settings == self._requested:
             self._requested = None
@@ -217,9 +217,10 @@ class Ui:
         elif now - press_time < HOLD_TO_CLOSE_MENU:
             self._select(now)
         elif self._view is _View.DELETE:
+            logger.info("Kept %s", os.path.basename(self._playback.selected()))
             self._view = _View.PLAYBACK
         elif self._view is not _View.PLAYBACK or not self._playback.back():
-            self._close_menu()
+            self._close_menu("held")
 
     def _release_in_viewfinder(self, now: float) -> None:
         if self._press_turns >= GESTURE_DETENTS:
@@ -249,8 +250,10 @@ class Ui:
         else:
             self._zoom_index = max(0, min(len(FOCUS_ZOOMS) - 1, self._zoom_index + detents))
             self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
+            logger.info("Focus %dx", FOCUS_ZOOMS[self._zoom_index])
 
     def _open_menu(self, now: float) -> None:
+        logger.info("Menu opened")
         self._view = _View.MENU
         self._menu_scroll.jump(self._selected_index())
         self._menu_reveal.jump(0)
@@ -261,22 +264,27 @@ class Ui:
         item = self._selected_item()
         if self._view is _View.PLAYBACK:
             if not self._playback.press(now, recording=self._status.recording_since is not None):
-                self._close_menu()
+                self._close_menu("no files")
         elif self._view is _View.DELETE:
+            path = self._playback.selected()
+            logger.info("%s %s", "Deleting" if self._delete_chosen else "Kept", os.path.basename(path))
             if self._delete_chosen:
-                self._capture.send(Command.DELETE_FILE, self._playback.selected())
+                self._capture.send(Command.DELETE_FILE, path)
                 self._playback.remove_selected()
             self._view = _View.PLAYBACK
         elif self._view is _View.FOCUS:
+            logger.info("Focus closed")
             self._capture.send(Command.ZOOM, 1)
             self._view = _View.MENU
         elif self._view is _View.EDIT:
             if item is _POWER_OFF and self._power_off_chosen:
+                logger.info("Power off chosen")
                 self._capture.send(Command.POWER_OFF)
                 self._powering_off = True
             else:
                 self._view = _View.MENU
         elif item is _FOCUS:
+            logger.info("Focus %dx", FOCUS_ZOOMS[self._zoom_index])
             self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
             self._view = _View.FOCUS
         elif item is _PLAYBACK:
@@ -284,8 +292,9 @@ class Ui:
             self._playback.open()
             self._view = _View.PLAYBACK
         elif item is _EXIT:
-            self._close_menu()
+            self._close_menu("Exit")
         else:
+            logger.info("Editing %s", item.title)
             self._power_off_chosen = False
             self._view = _View.EDIT
             self._wheel.jump(self._wheel_values(item)[1])
@@ -305,12 +314,16 @@ class Ui:
         self._menu_scroll.jump(self._menu_items().index(item))
 
     def _open_delete(self) -> None:
+        logger.info("Asked to delete %s", os.path.basename(self._playback.selected()))
         self._playback.pause()
         self._delete_chosen = False
         self._wheel.jump(0)
         self._view = _View.DELETE
 
-    def _close_menu(self) -> None:
+    def _close_menu(self, reason: str) -> None:
+        """Goes back to the viewfinder; reason says why, for the log."""
+        if self._view is not _View.VIEWFINDER:
+            logger.info("Back to the viewfinder from %s: %s", self._view.name.lower(), reason)
         if self._view is _View.FOCUS:
             self._capture.send(Command.ZOOM, 1)
         elif self._view in (_View.PLAYBACK, _View.DELETE):

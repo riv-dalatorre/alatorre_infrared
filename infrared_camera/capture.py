@@ -1,6 +1,7 @@
 """The capture service's logic: triggers, recordings and settings."""
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import queue
@@ -76,6 +77,7 @@ class CaptureService:
         if event.kind is EventKind.PORT_TRIGGER:
             self._port_trigger_closed = event.value
             if event.value and self._port_connected:
+                logger.info("Side port trigger")
                 self._trigger()
         elif event.kind is EventKind.PORT_CONNECTED:
             self._port_connected = event.value
@@ -87,6 +89,7 @@ class CaptureService:
 
     def _run_command(self, command: Command, argument: object) -> None:
         if command is Command.SHUTTER_BUTTON:
+            logger.info("Shutter button%s", ", ignored: the side port has a plug in" if self._port_connected else "")
             self._button_capture = None if self._port_connected else self._trigger()
         elif command is Command.UNDO_BUTTON:
             self._discard_button_capture()
@@ -103,8 +106,11 @@ class CaptureService:
             self._forget(argument)
             logger.info("Deleted %s", argument)
         elif command is Command.POWER_OFF:
+            logger.info("Powering off")
             # systemd then stops this service, which finishes any recording and queued writes.
-            subprocess.run(["sudo", "systemctl", "poweroff"], check=False)
+            result = subprocess.run(["sudo", "systemctl", "poweroff"], check=False)
+            if result.returncode:
+                logger.error("Power off failed: systemctl exited with %d", result.returncode)
 
     def _port_shooting(self) -> bool:
         """Whether the side port's trigger is held for repeated photos."""
@@ -136,6 +142,7 @@ class CaptureService:
         path = self._store.new_path(_EXTENSIONS[settings.image_format])
         self._store.save(path, data)
         self._last_capture = _name(path)
+        logger.info("Photo %s", path)
         return path
 
     def _start_recording(self) -> Optional[str]:
@@ -182,6 +189,7 @@ class CaptureService:
         current = self._camera.settings
         if settings == current:
             return
+        logger.info("Settings: %s", _changes(current, settings))
         if settings.mode != current.mode and self._recording_path is not None:
             self._stop_recording()
         self._camera.apply(settings)
@@ -214,3 +222,10 @@ class CaptureService:
 
 def _name(path: str) -> str:
     return os.path.splitext(os.path.basename(path))[0]
+
+
+def _changes(old: Settings, new: Settings) -> str:
+    """Describes the settings that differ, such as "iso 100 -> 200"; 0 is AUTO."""
+    return ", ".join(
+        "%s %s -> %s" % (field.name, getattr(old, field.name), getattr(new, field.name))
+        for field in dataclasses.fields(new) if getattr(old, field.name) != getattr(new, field.name))

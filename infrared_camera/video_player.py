@@ -7,6 +7,7 @@ from typing import Dict, Optional, Tuple
 
 import numpy
 
+from .logs import LoggedThread
 from .mp4 import Mp4Video
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ class VideoPlayer:
         self._frames: Dict[int, numpy.ndarray] = {}
         self._run: Optional[_Run] = None
         self._closed = False
-        self._thread = threading.Thread(target=self._decode, name="video-decoder", daemon=True)
+        self._thread = LoggedThread(target=self._decode, name="video-decoder", daemon=True)
         self._thread.start()
 
     @property

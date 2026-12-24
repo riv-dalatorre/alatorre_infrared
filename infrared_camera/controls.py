@@ -9,6 +9,7 @@ from typing import List, Optional
 import RPi.GPIO as GPIO
 
 from .events import Event, EventKind
+from .logs import LoggedThread
 from .quadrature import QuadratureDecoder
 
 BUTTON_PIN = 22
@@ -98,7 +99,7 @@ class _SwitchPoller:
         self._events = events
         self._switches = switches
         self._stopping = threading.Event()
-        self._thread = threading.Thread(target=self._poll, name="switch-poller", daemon=True)
+        self._thread = LoggedThread(target=self._poll, name="switch-poller", daemon=True)
         self._thread.start()
 
     def close(self) -> None:

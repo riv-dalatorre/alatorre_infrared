@@ -10,6 +10,7 @@ from typing import Callable, Optional, Tuple
 import numpy
 from picamera import mmal, mmalobj
 
+from .logs import LoggedThread
 from .mp4 import Mp4Video
 
 _INPUT_BUFFERS = 4
@@ -44,7 +45,7 @@ class GpuDecoder:
         # Fed directly rather than through picamera's Python source: its connection gives the input a callback
         # that sends an empty buffer back for each one the decoder returns, starving the feeder.
         self._input_callback = mmal.MMAL_PORT_BH_CB_T(_release)
-        self._feeder = threading.Thread(target=self._feed, name="video-feeder", daemon=True)
+        self._feeder = LoggedThread(target=self._feed, name="video-feeder", daemon=True)
         try:
             self._connect()
         except BaseException:
