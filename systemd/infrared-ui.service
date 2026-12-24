@@ -1,0 +1,17 @@
+[Unit]
+Description=Infrared camera display and knob
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+User=@USER@
+WorkingDirectory=@REPO_DIR@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m infrared_camera.ui_main
+Restart=on-failure
+RestartSec=2
+# The capture service comes first when both want the CPU.
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

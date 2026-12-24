@@ -1,0 +1,15 @@
+[Unit]
+Description=Infrared camera capture service
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+User=@USER@
+WorkingDirectory=@REPO_DIR@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m infrared_camera.capture_main
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

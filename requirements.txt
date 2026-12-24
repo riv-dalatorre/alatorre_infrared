@@ -1,0 +1,2 @@
+# Installed system-wide by setup.sh. picamera, numpy, Pillow, RPi.GPIO and spidev come from apt.
+st7735==0.0.4

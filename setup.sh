@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Sets up a Raspberry Pi (Raspbian Buster) to run the infrared camera from this checkout at boot.
+# Run as the user the camera should run as (pi). Safe to run again after every pull.
+set -euo pipefail
+
+repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+user=$(id -un)
+reboot_needed=false
+
+missing=()
+for package in python3-picamera python3-numpy python3-pil python3-rpi.gpio python3-spidev python3-pip \
+    ffmpeg fonts-dejavu-core; do
+  if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q "install ok installed"; then
+    missing+=("$package")
+  fi
+done
+if ((${#missing[@]})); then
+  sudo apt-get update
+  sudo apt-get install -y "${missing[@]}"
+fi
+sudo pip3 install --quiet -r "$repo_dir/requirements.txt"
+
+# raspi-config's get_* functions print 0 when a feature is on.
+if [[ $(sudo raspi-config nonint get_camera) != 0 ]]; then
+  sudo raspi-config nonint do_camera 0
+  reboot_needed=true
+fi
+if [[ $(sudo raspi-config nonint get_spi) != 0 ]]; then
+  sudo raspi-config nonint do_spi 0
+  reboot_needed=true
+fi
+# 12 MP stills and the 1080p encoder need more GPU memory than the default 128 MB.
+if [[ $(sudo raspi-config nonint get_config_var gpu_mem /boot/config.txt) != 256 ]]; then
+  sudo raspi-config nonint do_memory_split 256
+  reboot_needed=true
+fi
+# A desktop would take CPU and memory the camera needs.
+if [[ $(sudo raspi-config nonint get_boot_cli) != 0 ]]; then
+  sudo raspi-config nonint do_boot_behaviour B1
+  reboot_needed=true
+fi
+
+# The previous software started from root's crontab and would fight over the camera.
+if sudo crontab -l 2>/dev/null | grep -q launcher.sh; then
+  sudo crontab -l | { grep -v launcher.sh || true; } | sudo crontab -
+  echo "Removed the old launcher.sh line from root's crontab"
+fi
+
+for template in "$repo_dir"/systemd/*.service; do
+  sed -e "s|@USER@|$user|g" -e "s|@REPO_DIR@|$repo_dir|g" "$template" \
+    | sudo tee "/etc/systemd/system/$(basename "$template")" >/dev/null
+done
+sudo systemctl daemon-reload
+sudo systemctl enable infrared-capture.service infrared-ui.service
+
+if $reboot_needed; then
+  echo "Set up. Reboot to apply the camera, SPI, memory and boot settings: sudo reboot"
+else
+  sudo systemctl restart infrared-capture.service infrared-ui.service
+  echo "Set up and started."
+fi
