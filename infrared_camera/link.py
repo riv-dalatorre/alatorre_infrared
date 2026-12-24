@@ -92,8 +92,7 @@ class UiConnection:
             self._changed.notify()
 
     def close(self) -> None:
-        self._listener.close()
-        os.remove(SOCKET_PATH)
+        self._listener.close()  # which also deletes the socket file
 
     def _receive(self) -> None:
         while True:
