@@ -26,6 +26,7 @@ _CHOICES = {
     ),
     "photo_size": (PHOTO_12MP, PHOTO_3MP),
     "image_format": ("jpeg", "png"),
+    "ir_balance": (False, True),
 }
 
 
@@ -38,6 +39,9 @@ class Settings:
     shutter_us: int = AUTO  # exposure time in microseconds; AUTO lets the camera choose
     photo_size: str = PHOTO_12MP
     image_format: str = "jpeg"
+    # Scale green and blue to red's level, undoing the Bayer filter's infrared attenuation;
+    # False leaves every channel's gain at 1.
+    ir_balance: bool = True
 
     def choices(self, name: str) -> Tuple[Any, ...]:
         """Returns the values setting `name` can take alongside the other current settings."""

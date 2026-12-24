@@ -40,7 +40,8 @@ class SettingsFileTest(unittest.TestCase):
         self._sandbox.cleanup()
 
     def test_loads_the_settings_it_saved(self) -> None:
-        settings = Settings(mode=VIDEO, iso=400, shutter_us=8000, photo_size="3MP", image_format="png")
+        settings = Settings(
+            mode=VIDEO, iso=400, shutter_us=8000, photo_size="3MP", image_format="png", ir_balance=False)
 
         SettingsFile(self.path).save(settings)
 

@@ -55,12 +55,17 @@ def _shutter_label(shutter_us: int) -> str:
     return "%ds" % (shutter_us // 1000000)
 
 
+def _ir_balance_label(ir_balance: bool) -> str:
+    return "Auto" if ir_balance else "Off"
+
+
 _FORMAT_LABELS = {"jpeg": "JPG", "png": "PNG"}
 _ISO = _Choice("ISO", "iso", _iso_label)
 _SHUTTER = _Choice("Shutter", "shutter_us", _shutter_label)
 _MODE = _Choice("Mode", "mode", str.capitalize)
 _SIZE = _Choice("Size", "photo_size", str)
 _FORMAT = _Choice("Format", "image_format", _FORMAT_LABELS.__getitem__)
+_IR_BALANCE = _Choice("IR bal.", "ir_balance", _ir_balance_label)
 _FOCUS = "Focus"
 _POWER_OFF = "Power"
 _EXIT = "Exit"
@@ -214,7 +219,7 @@ class Ui:
         items: List[_MenuItem] = [_ISO, _SHUTTER, _MODE]
         if self._status.settings.mode == PHOTO:
             items += [_SIZE, _FORMAT]
-        return items + [_FOCUS, _POWER_OFF, _EXIT]
+        return items + [_IR_BALANCE, _FOCUS, _POWER_OFF, _EXIT]
 
     def _render_when_due(self) -> None:
         elapsed = time.monotonic() - self._last_render

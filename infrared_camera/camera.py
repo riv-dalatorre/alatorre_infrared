@@ -1,6 +1,7 @@
 """The HQ camera, kept open: preview frames, photos and H.264 video."""
 from __future__ import annotations
 
+import ctypes
 import io
 import time
 import warnings
@@ -25,6 +26,7 @@ _PREVIEW_PORT = 2
 # Firmware parameters newer than picamera 1.13, numbered as in userland's mmal_parameters_camera.h.
 _ANALOG_GAIN = mmal.MMAL_PARAMETER_GROUP_CAMERA + 0x59
 _DIGITAL_GAIN = mmal.MMAL_PARAMETER_GROUP_CAMERA + 0x5A
+_GREYWORLD_AWB = 10  # MMAL_PARAM_AWBMODE_GREYWORLD
 
 
 class CameraError(Exception):
@@ -36,7 +38,8 @@ class Camera:
 
     Photo mode previews from a 2028x1520 video port at VIEWFINDER_FPS and takes 12 MP photos from
     the still port (~0.9 s) or 3 MP photos from the video port (~0.15 s). Video mode records
-    1080p at VIDEO_FPS. The image is monochrome with white balance off, as the original software made it.
+    1080p at VIDEO_FPS. The image is monochrome; Settings.ir_balance chooses greyworld white balance
+    or none, as the original software had.
     """
 
     def __init__(
@@ -62,11 +65,12 @@ class Camera:
 
     def apply(self, settings: Settings) -> None:
         """Switches to settings. Changing mode reopens the camera (about a second); stop recording first."""
-        reopen = settings.mode != self._settings.mode
-        self._settings = settings
-        if reopen:
+        previous, self._settings = self._settings, settings
+        if settings.mode != previous.mode:
             self._picamera.close()
             self._open()
+        elif settings.ir_balance != previous.ir_balance:
+            self._apply_balance()
         self._apply_exposure()
 
     def capture_photo(self) -> bytes:
@@ -126,11 +130,10 @@ class Camera:
         else:
             camera = picamera.PiCamera(resolution=VIDEO_RESOLUTION, framerate=VIDEO_FPS)
         camera.color_effects = (128, 128)
-        camera.awb_mode = "off"
-        camera.awb_gains = (1, 1)
         camera.contrast = 20
         self._picamera = camera
         self._long_frames = False
+        self._apply_balance()
         self._start_preview()
 
     def _start_preview(self) -> None:
@@ -152,6 +155,18 @@ class Camera:
         # control back to automatic exposure.
         self._set_gain(_ANALOG_GAIN, self._settings.iso / 100)
         self._set_gain(_DIGITAL_GAIN, 0 if self._settings.iso == AUTO else 1)
+
+    def _apply_balance(self) -> None:
+        if not self._settings.ir_balance:
+            self._picamera.awb_mode = "off"
+            self._picamera.awb_gains = (1, 1)
+            return
+        # Greyworld white balance keeps scaling the channels to one level. Behind an infrared filter
+        # that undoes the green and blue filters' attenuation before demosaicing, so every pixel
+        # carries detail. picamera 1.13 predates the mode, so set it on its MMAL control port.
+        header = mmal.MMAL_PARAMETER_HEADER_T(mmal.MMAL_PARAMETER_AWB_MODE, ctypes.sizeof(mmal.MMAL_PARAMETER_AWBMODE_T))
+        self._picamera._camera.control.params[mmal.MMAL_PARAMETER_AWB_MODE] = mmal.MMAL_PARAMETER_AWBMODE_T(
+            header, _GREYWORLD_AWB)
 
     def _allow_long_frames(self, allow: bool) -> None:
         """Lets frames stretch to the longest exposure, or holds them at VIEWFINDER_FPS."""
