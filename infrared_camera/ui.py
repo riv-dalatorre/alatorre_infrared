@@ -123,6 +123,7 @@ class Ui:
         self._power_off_chosen = False
         self._delete_chosen = False
         self._powering_off = False
+        self._power_off_failures = 0  # the capture service's count when power off was last chosen
         self._press_time: Optional[float] = None  # when the button went down; None once released
         self._press_turns = 0  # detents turned while the button is down
         self._press_shutter = False  # the current press worked the shutter
@@ -190,6 +191,9 @@ class Ui:
             self._capture_time = time.monotonic()
             if self._view in (_View.PLAYBACK, _View.DELETE):
                 self._close_menu("side port capture")  # show it happening
+        if self._powering_off and status.power_off_failures > self._power_off_failures:
+            self._powering_off = False
+            self._close_menu("power off failed")  # where the capture service's notice shows
         self._status = status
         if status.settings == self._requested:
             self._requested = None
@@ -281,6 +285,7 @@ class Ui:
                 logger.info("Power off chosen")
                 self._capture.send(Command.POWER_OFF)
                 self._powering_off = True
+                self._power_off_failures = self._status.power_off_failures
             else:
                 self._view = _View.MENU
         elif item is _FOCUS:

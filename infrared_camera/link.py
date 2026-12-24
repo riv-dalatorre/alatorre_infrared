@@ -58,6 +58,7 @@ class CaptureStatus:
     notice_until: float
     free_bytes: int
     write_failed: bool
+    power_off_failures: int  # since the capture service started
 
 
 class UiConnection:

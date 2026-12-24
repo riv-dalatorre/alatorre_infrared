@@ -45,6 +45,7 @@ class CaptureService:
         self._last_capture = ""
         self._notice = ""
         self._notice_until = 0.0
+        self._power_off_failures = 0
         self._sent_status: Optional[CaptureStatus] = None
         self._sent_time = 0.0
         self._running = True
@@ -112,6 +113,8 @@ class CaptureService:
             result = subprocess.run(["sudo", "systemctl", "poweroff"], check=False)
             if result.returncode:
                 logger.error("Power off failed: systemctl exited with %d", result.returncode)
+                self._power_off_failures += 1
+                self._show_notice("Power err", NOTICE_TIME)
 
     def _port_shooting(self) -> bool:
         """Whether the side port's trigger is held for repeated photos."""
@@ -223,6 +226,7 @@ class CaptureService:
             notice_until=self._notice_until,
             free_bytes=self._store.free_bytes(),
             write_failed=self._store.write_failed,
+            power_off_failures=self._power_off_failures,
         )
         now = time.monotonic()
         if status == self._sent_status and now - self._sent_time < STATUS_INTERVAL:
