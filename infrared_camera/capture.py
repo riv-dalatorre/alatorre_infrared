@@ -162,7 +162,14 @@ class CaptureService:
     def _stop_recording(self) -> None:
         path, self._recording_path = self._recording_path, None
         self._recording_since = None
-        if self._camera.stop_recording():
+        try:
+            has_frames = self._camera.stop_recording()
+        except CameraError as error:
+            logger.error("Recording %s failed, keeping what was written: %s", path, error)
+            self._show_notice("Video err", NOTICE_TIME)
+            self._store.save_video(path)
+            return
+        if has_frames:
             self._store.save_video(path)
             logger.info("Recorded %s", path)
             return
@@ -193,7 +200,11 @@ class CaptureService:
         if settings.mode != current.mode and self._recording_path is not None:
             self._stop_recording()
         self._camera.apply(settings)
-        self._settings_file.save(settings)
+        try:
+            self._settings_file.save(settings)
+        except OSError as error:  # such as a full card; the settings still apply until the camera restarts
+            logger.error("Could not save settings: %s", error)
+            self._show_notice("Save err", NOTICE_TIME)
 
     def _show_notice(self, text: str, duration: float) -> None:
         self._notice = text

@@ -105,17 +105,23 @@ class Camera:
         """Starts recording video without audio into a raw H.264 file at path. Video mode only."""
         try:
             self._picamera.start_recording(path, format="h264", splitter_port=_RECORDING_PORT)
-        except picamera.PiCameraError as error:
+        except (picamera.PiCameraError, OSError) as error:  # picamera opens the file itself
             raise CameraError(str(error)) from error
 
     def stop_recording(self) -> bool:
         """Stops recording and returns whether the file holds any frame; it is complete on return.
 
         A recording stopped within a couple of frames of starting holds only the stream's headers.
+        Raises CameraError if writing the file failed, such as on a full card; the file keeps what
+        was written before, and the camera can record again.
         """
         # picamera's public `frame` may describe the preview, and it forgets the encoder once stopped.
         encoder = self._picamera._encoders[_RECORDING_PORT]
-        self._picamera.stop_recording(splitter_port=_RECORDING_PORT)
+        try:
+            # A write that failed mid-recording stopped it then; picamera raises its OSError here.
+            self._picamera.stop_recording(splitter_port=_RECORDING_PORT)
+        except (picamera.PiCameraError, OSError) as error:
+            raise CameraError(str(error)) from error
         return encoder.frame.index > 0  # counts the frames written after the headers
 
     def set_zoom(self, factor: float) -> None:
