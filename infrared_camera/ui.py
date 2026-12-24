@@ -33,7 +33,8 @@ IDLE_INTERVAL = 0.5  # s between frames otherwise
 SLIDE_TIME = 0.18  # s the menu or a value wheel takes to follow a turn
 REVEAL_TIME = 0.22  # s the menu takes to open
 FOCUS_ZOOMS = (2, 4, 8, 16)
-POWER_OFF_LINES = ("Powering off", "Switch off once", "the LED stays off")
+# The Pi's own LED, yellow; the power board's blue one stays on until the switch is off.
+POWER_OFF_LINES = ("Powering off", "Switch off once the", "yellow LED stays off")
 
 
 class _View(enum.Enum):
