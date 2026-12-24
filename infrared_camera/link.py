@@ -35,7 +35,7 @@ class Command(enum.Enum):
 
     BUTTON_PRESSED = enum.auto()  # the knob was pressed in the viewfinder
     UNDO_BUTTON = enum.auto()  # that press went on to open the menu, so any file it started is unwanted
-    STEP_SETTING = enum.auto()  # argument: (setting name, steps along its choices)
+    APPLY_SETTINGS = enum.auto()  # argument: the Settings to switch to
     ZOOM = enum.auto()  # argument: magnification of the preview
     POWER_OFF = enum.auto()
 
@@ -47,6 +47,7 @@ class CaptureStatus:
     settings: Settings
     port_connected: bool
     recording_since: Optional[float]  # time.monotonic() when recording started; None when not recording
+    exposing_since: Optional[float]  # time.monotonic() when a long exposure started; None otherwise
     last_capture: str  # name of the newest photo or video; "" before the first or after a discard
     notice: str  # message to show until notice_until (time.monotonic()), such as an error
     notice_until: float

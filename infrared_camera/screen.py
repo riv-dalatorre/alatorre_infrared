@@ -1,84 +1,401 @@
-"""Screen layouts: the preview with a text column beside it, or a full-screen message."""
+"""What the screen shows: viewfinder, menu, setting editor, focus aid and messages."""
 from __future__ import annotations
 
 import dataclasses
-from typing import Optional, Sequence, Tuple
+import math
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy
 from PIL import Image, ImageDraw, ImageFont
 
+from . import icons
 from .display import Display
 from .link import PREVIEW_BOX
 
 Colour = Tuple[int, int, int]
-WHITE = (255, 255, 255)
-GREY = (140, 140, 140)
-GREEN = (70, 255, 150)
-RED = (255, 70, 70)
+BLACK = (0, 0, 0)
+PANEL = (18, 18, 22)
+RULE = (46, 46, 54)
+WHITE = (235, 235, 235)
+GREY = (128, 128, 138)
+DIM = (58, 58, 66)
+ACCENT = (255, 145, 40)
+ACCENT_SHADE = (70, 38, 8)
+RED = (255, 60, 55)
+RED_SHADE = (96, 16, 14)
+GREEN = (70, 215, 120)
+
+FLASH_TIME = 0.3  # s the preview flashes after each new photo or recording
+TOAST_TIME = 2.0  # s the newest file's name shows over the preview
 
 _FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 _BOLD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-_COLUMN_X = PREVIEW_BOX[0] + 2
+_WIDTH, _HEIGHT = Display.WIDTH, Display.HEIGHT
+_PANEL_LEFT = PREVIEW_BOX[0] + 1  # the status panel beside the preview, after a one-pixel rule
+_PANEL_CENTRE = (_PANEL_LEFT + _WIDTH) // 2
+_PANEL_TEXT_LEFT = _PANEL_LEFT + 3
+_PANEL_TEXT_RIGHT = _WIDTH - 3
+_CAROUSEL_SPACING = 40  # px between menu icons
+_HISTOGRAM_BINS = 15
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class ViewfinderView:
+    """Everything the viewfinder shows. Times are in seconds."""
+
+    frame: Optional[numpy.ndarray]  # latest preview; None before the first
+    video: bool
+    headline: str  # photo size, or the video resolution
+    detail: str  # image format, or the video frame rate
+    iso: Optional[str]  # None while automatic
+    shutter: Optional[str]  # None while automatic
+    ir_balance: bool
+    external_trigger: bool  # the side port, not the knob, is the trigger
+    free: str  # free storage
+    write_failed: bool
+    recording: Optional[float]  # time recorded so far; None when not recording
+    exposing: Optional[float]  # time into a long exposure; None when none is under way
+    notice: str  # error to show; "" for none
+    last_capture: str  # newest file's name; "" for none
+    since_capture: float  # time since last_capture appeared
+    gesture: float  # progress of the hold-and-turn that opens the menu, 0 to 1
 
 
 @dataclasses.dataclass(frozen=True)
-class Line:
-    """A line of text in the column."""
+class MenuEntry:
+    title: str
+    icon: str  # an icons.icon name
+    value: str  # current value; "" for an action
 
-    text: str
-    colour: Colour = WHITE
-    large: bool = False
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class EditorView:
+    """A setting's choices on a wheel."""
+
+    title: str
+    icon: str
+    values: Sequence[str]
+    position: float  # index of the value at the centre, fractional while the wheel turns
+    accent: Colour
+    preview: bool  # True shows the preview and its histogram beside a narrow wheel
+    frame: Optional[numpy.ndarray]
+    hold: float  # progress of a hold on the button towards closing the menu, 0 to 1
 
 
 class Screen:
-    """Lays out and draws whole screens on the Display."""
+    """Draws whole screens on the Display from cached text and icon masks."""
 
     def __init__(self, display: Display) -> None:
         self._display = display
-        self._small = ImageFont.truetype(_FONT, 10)
-        self._large = ImageFont.truetype(_BOLD_FONT, 12)
-        self._line_height = {False: 11, True: 14}
+        self._fonts = {
+            "tiny": ImageFont.truetype(_BOLD_FONT, 8),
+            "small": ImageFont.truetype(_FONT, 9),
+            "body": ImageFont.truetype(_BOLD_FONT, 10),
+            "label": ImageFont.truetype(_BOLD_FONT, 11),
+            "title": ImageFont.truetype(_BOLD_FONT, 13),
+            "value": ImageFont.truetype(_BOLD_FONT, 15),
+            "big": ImageFont.truetype(_BOLD_FONT, 20),
+            "logo": ImageFont.truetype(_BOLD_FONT, 32),
+        }
+        self._texts: Dict[Tuple[str, str], Image.Image] = {}
 
-    def show(
-        self,
-        frame: Optional[numpy.ndarray],
-        lines: Sequence[Line],
-        meter: Optional[float] = None,
-        border: Optional[Colour] = None,
-    ) -> None:
-        """Draws frame centred in PREVIEW_BOX and lines down the column beside it.
+    def show_viewfinder(self, view: ViewfinderView) -> None:
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        frame_box = self._paste_frame(image, view.frame)
+        if view.since_capture < FLASH_TIME:
+            _tint(image, frame_box, WHITE, 0.75 * (1 - view.since_capture / FLASH_TIME))
+        if view.recording is not None:
+            self._draw_recording(image, frame_box, view.recording)
+        if view.exposing is not None:
+            self._draw_exposing(image, view.exposing)
+        if view.notice:
+            self._draw_banner(image, view.notice)
+        elif view.last_capture and view.since_capture < TOAST_TIME:
+            self._draw_toast(image, view.last_capture, view.since_capture)
+        if view.gesture > 0:
+            image.paste(ACCENT, (0, 0, round(PREVIEW_BOX[0] * view.gesture), 2))
+        self._draw_status_panel(image, view)
+        self._display.show(image)
 
-        meter: 0 to 1, shown as a marker on a scale at the foot of the column; None shows no scale.
-        border: colour of an outline around the preview box; None draws none.
+    def show_menu(self, entries: Sequence[MenuEntry], position: float, reveal: float, hold: float) -> None:
+        """Draws entries as a carousel of icons centred on `position`, an index that is fractional while
+        the carousel scrolls and may run past either end, wrapping round.
+
+        reveal: 0 to 1 as the menu opens, sliding and fading in.
         """
-        image = Image.new("RGB", (Display.WIDTH, Display.HEIGHT))
-        box_width, box_height = PREVIEW_BOX
-        if frame is not None:
-            height, width = frame.shape[:2]
-            image.paste(Image.fromarray(frame), ((box_width - width) // 2, (box_height - height) // 2))
-        draw = ImageDraw.Draw(image)
-        if border is not None:
-            draw.rectangle((0, 0, box_width - 1, box_height - 1), outline=border)
-        y = 0
-        for line in lines:
-            draw.text((_COLUMN_X, y), line.text, font=self._large if line.large else self._small, fill=line.colour)
-            y += self._line_height[line.large]
-        if meter is not None:
-            scale_y = Display.HEIGHT - 3
-            right = Display.WIDTH - 2
-            draw.line((_COLUMN_X, scale_y, right, scale_y), fill=GREY)
-            marker_x = _COLUMN_X + round(meter * (right - _COLUMN_X))
-            draw.line((marker_x, scale_y - 4, marker_x, scale_y + 2), fill=WHITE, width=2)
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        shift = -round((1 - reveal) * 12)  # slides down into place as it opens
+        tile_top = 4 + shift
+        self._paste_mask(image, icons.rounded_rectangle(36, 34, 8), (62, tile_top), _scale(ACCENT_SHADE, reveal))
+        self._paste_mask(image, icons.rounded_rectangle(36, 34, 8, line=1), (62, tile_top), _scale(ACCENT, reveal))
+        first = math.floor(position) - 2
+        for index in range(first, first + 6):
+            offset = index - position
+            distance = abs(offset)
+            colour = _mix(ACCENT, GREY, distance) if distance < 1 else _mix(GREY, DIM, min(1.0, distance - 1))
+            size = round(24 - 6 * min(1.0, distance))
+            centre = (round(_WIDTH / 2 + offset * _CAROUSEL_SPACING), tile_top + 17)
+            self._paste_icon(image, entries[index % len(entries)].icon, size, centre, _scale(colour, reveal))
+        nearest = round(position)
+        entry = entries[nearest % len(entries)]
+        # Titles fade out as the carousel leaves an entry and in as it reaches the next.
+        clarity = reveal * (1 - 0.85 * min(1.0, 2 * abs(position - nearest)))
+        self._draw_text(image, entry.title, "title", (_WIDTH // 2, 41 + shift), _scale(WHITE, clarity), "centre")
+        if entry.value:
+            self._draw_text(image, entry.value, "label", (_WIDTH // 2, 58 + shift), _scale(ACCENT, clarity), "centre")
+        self._draw_page_dots(image, len(entries), nearest % len(entries), _scale(ACCENT, reveal))
+        _draw_hold(image, hold)
         self._display.show(image)
 
-    def show_message(self, lines: Sequence[str], colour: Colour = WHITE) -> None:
-        """Draws lines centred on an otherwise black screen."""
-        image = Image.new("RGB", (Display.WIDTH, Display.HEIGHT))
-        draw = ImageDraw.Draw(image)
-        line_height = self._line_height[True] + 4
-        y = (Display.HEIGHT - line_height * len(lines)) // 2
-        for text in lines:
-            width = draw.textsize(text, font=self._large)[0]
-            draw.text(((Display.WIDTH - width) // 2, y), text, font=self._large, fill=colour)
-            y += line_height
+    def show_editor(self, view: EditorView) -> None:
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        if view.preview:
+            self._paste_frame(image, view.frame)
+            image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
+            image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
+            self._draw_wheel(image, view, (_PANEL_LEFT + 2, 13, _WIDTH - 2, 55), "body", 14, PANEL)
+            self._draw_text(image, view.title, "body", (_PANEL_CENTRE, 1), WHITE, "centre")
+            if view.frame is not None:
+                self._draw_histogram(image, view.frame, (_PANEL_TEXT_LEFT, 58, _PANEL_TEXT_RIGHT, 78))
+        else:
+            self._draw_wheel(image, view, (22, 16, 138, _HEIGHT), "value", 21, BLACK)
+            self._paste_icon(image, view.icon, 14, (11, 9), view.accent)
+            self._draw_text(image, view.title, "label", (22, 2), WHITE)
+        _draw_hold(image, view.hold)
         self._display.show(image)
+
+    def show_focus(self, frame: Optional[numpy.ndarray], zoom: str, zoom_index: int, zoom_count: int,
+                   hold: float) -> None:
+        """Draws the magnified preview with a crosshair, and the magnification beside it."""
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        left, top, right, bottom = self._paste_frame(image, frame)
+        x, y = (left + right) // 2, (top + bottom) // 2
+        for box in ((x - 9, y, x - 3, y + 1), (x + 3, y, x + 9, y + 1), (x, y - 9, x + 1, y - 3), (x, y + 3, x + 1, y + 9)):
+            image.paste(ACCENT, box)
+        image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
+        image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
+        self._paste_icon(image, "focus", 18, (_PANEL_CENTRE, 14), ACCENT)
+        self._draw_text(image, zoom, "big", (_PANEL_CENTRE, 30), WHITE, "centre")
+        dots_left = _PANEL_CENTRE - (zoom_count * 8 - 3) // 2
+        for index in range(zoom_count):
+            colour = ACCENT if index == zoom_index else DIM
+            self._paste_mask(image, icons.disc(5), (dots_left + index * 8, 64), colour)
+        _draw_hold(image, hold)
+        self._display.show(image)
+
+    def show_message(self, lines: Sequence[str], colour: Colour = WHITE, icon: str = "",
+                     spinner_step: Optional[int] = None) -> None:
+        """Draws an icon or a spinner (a step from 0 to icons.SPINNER_STEPS) above lines of text,
+        the first in colour, all centred."""
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        y = (_HEIGHT - 14 * len(lines)) // 2
+        if icon or spinner_step is not None:
+            y += 13
+            centre = (_WIDTH // 2, y - 17)
+            if icon:
+                self._paste_icon(image, icon, 22, centre, colour)
+            else:
+                self._paste_mask(image, icons.rounded_rectangle(22, 22, 11, line=2), (centre[0] - 11, centre[1] - 11), DIM)
+                self._paste_mask(image, icons.spinner(22, spinner_step), (centre[0] - 11, centre[1] - 11), ACCENT)
+        for index, line in enumerate(lines):
+            font, line_colour = ("label", colour) if index == 0 else ("small", GREY)
+            self._draw_text(image, line, font, (_WIDTH // 2, y), line_colour, "centre")
+            y += 14
+        self._display.show(image)
+
+    def show_splash(self) -> None:
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        self._draw_text(image, "AIR", "logo", (_WIDTH // 2, 12), ACCENT, "centre")
+        image.paste(ACCENT_SHADE, (52, 51, 108, 52))
+        self._draw_text(image, " ".join("INFRARED"), "small", (_WIDTH // 2, 56), GREY, "centre")
+        self._display.show(image)
+
+    def _draw_status_panel(self, image: Image.Image, view: ViewfinderView) -> None:
+        image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
+        image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
+        header = (_PANEL_TEXT_LEFT + 6, 9)
+        if view.recording is not None:
+            blink = RED if view.recording % 1 < 0.6 else RED_SHADE
+            self._paste_icon(image, "record", 11, header, blink)
+            minutes, seconds = divmod(int(view.recording), 60)
+            self._draw_text(image, "%d:%02d" % (minutes, seconds), "body", (_PANEL_TEXT_RIGHT, 3), RED, "right")
+        else:
+            self._paste_icon(image, "video" if view.video else "camera", 13, header, WHITE)
+            self._draw_text(image, view.headline, "body", (_PANEL_TEXT_RIGHT, 3), WHITE, "right")
+        if view.iso is None and view.shutter is None:
+            self._paste_mask(image, icons.rounded_rectangle(46, 20, 5, line=1), (_PANEL_TEXT_LEFT, 21), GREEN)
+            self._draw_text(image, "AUTO", "label", (_PANEL_CENTRE, 24), GREEN, "centre")
+        else:
+            self._draw_text(image, "ISO", "small", (_PANEL_TEXT_LEFT, 20), GREY)
+            self._draw_setting(image, view.iso, 20)
+            self._paste_icon(image, "shutter", 9, (_PANEL_TEXT_LEFT + 5, 38), GREY)
+            self._draw_setting(image, view.shutter, 33)
+        self._draw_text(image, view.detail, "small", (_PANEL_TEXT_LEFT, 46), GREY)
+        if view.ir_balance:
+            self._draw_text(image, "IR", "tiny", (_PANEL_TEXT_RIGHT, 47), ACCENT, "right")
+        image.paste(RULE, (_PANEL_TEXT_LEFT, 61, _PANEL_TEXT_RIGHT + 1, 62))
+        if view.external_trigger:
+            self._paste_icon(image, "plug", 12, (_PANEL_TEXT_LEFT + 6, 71), GREEN)
+        else:
+            self._paste_icon(image, "button", 12, (_PANEL_TEXT_LEFT + 6, 71), GREY)
+        storage_colour = RED if view.write_failed else GREY
+        free = "ERR" if view.write_failed else view.free
+        width = self._draw_text(image, free, "small", (_PANEL_TEXT_RIGHT, 66), storage_colour, "right")
+        self._paste_icon(image, "card", 9, (_PANEL_TEXT_RIGHT - width - 6, 71), storage_colour)
+
+    def _draw_setting(self, image: Image.Image, value: Optional[str], top: int) -> None:
+        if value is None:
+            self._draw_text(image, "Auto", "body", (_PANEL_TEXT_RIGHT, top), GREEN, "right")
+        else:
+            self._draw_text(image, value, "body", (_PANEL_TEXT_RIGHT, top), WHITE, "right")
+
+    def _draw_recording(self, image: Image.Image, box: Tuple[int, int, int, int], seconds: float) -> None:
+        left, top, right, bottom = box
+        pulse = 0.55 + 0.45 * math.cos(seconds * 2 * math.pi)
+        colour = _scale(RED, pulse)
+        for edge in ((left, top, right, top + 2), (left, bottom - 2, right, bottom),
+                     (left, top, left + 2, bottom), (right - 2, top, right, bottom)):
+            image.paste(colour, edge)
+        chip_left, chip_top = left + 5, top + 5
+        _tint(image, (chip_left, chip_top, chip_left + 29, chip_top + 11), BLACK, 0.6)
+        if seconds % 1 < 0.6:
+            self._paste_mask(image, icons.disc(5), (chip_left + 3, chip_top + 3), RED)
+        self._draw_text(image, "REC", "tiny", (chip_left + 10, chip_top + 1), WHITE)
+
+    def _draw_exposing(self, image: Image.Image, seconds: float) -> None:
+        centre_x, centre_y = PREVIEW_BOX[0] // 2, PREVIEW_BOX[1] // 2
+        backdrop = icons.disc(46).point(lambda value: value * 180 // 255)
+        image.paste(BLACK, (centre_x - 23, centre_y - 23), backdrop)
+        corner = (centre_x - 17, centre_y - 17)
+        self._paste_mask(image, icons.rounded_rectangle(34, 34, 17, line=3), corner, DIM)
+        step = int(seconds * icons.SPINNER_STEPS) % icons.SPINNER_STEPS
+        self._paste_mask(image, icons.spinner(34, step), corner, ACCENT)
+        self._draw_text(image, "%ds" % seconds, "label", (centre_x, centre_y - 7), WHITE, "centre")
+
+    def _draw_banner(self, image: Image.Image, text: str) -> None:
+        width = PREVIEW_BOX[0] - 8
+        self._paste_mask(image, icons.rounded_rectangle(width, 15, 4), (4, 61), RED_SHADE)
+        self._paste_mask(image, icons.rounded_rectangle(width, 15, 4, line=1), (4, 61), RED)
+        self._draw_text(image, text, "body", (PREVIEW_BOX[0] // 2, 62), WHITE, "centre")
+
+    def _draw_toast(self, image: Image.Image, text: str, age: float) -> None:
+        slide = min(1.0, age / 0.15)
+        fade = min(1.0, (TOAST_TIME - age) / 0.4)
+        mask = self._text(text, "body")
+        width = mask.size[0] + 12
+        top = 62 + round((1 - slide) ** 3 * 18)
+        backdrop = icons.rounded_rectangle(width, 14, 7).point(lambda value: int(value * 0.7 * fade))
+        image.paste(BLACK, (4, top), backdrop)
+        self._paste_mask(image, mask, (10, top + 1), _scale(WHITE, fade))
+
+    def _draw_wheel(self, image: Image.Image, view: EditorView, box: Tuple[int, int, int, int], font: str,
+                    spacing: int, background: Colour) -> None:
+        """Draws the values on a wheel turning through the middle of box, which marks the centre value."""
+        left, top, right, bottom = box
+        middle = (top + bottom) // 2
+        band_height = spacing + 2
+        band = (left, middle - band_height // 2)
+        self._paste_mask(image, icons.rounded_rectangle(right - left, band_height, 5), band, _scale(view.accent, 0.28))
+        self._paste_mask(image, icons.rounded_rectangle(right - left, band_height, 5, line=1), band, view.accent)
+        text_height = self._text("0", font).size[1]
+        first = max(0, math.floor(view.position) - 3)
+        for index in range(first, min(len(view.values), first + 7)):
+            offset = index - view.position
+            y = round(middle + offset * spacing - text_height / 2 - 1)
+            if y < top - text_height or y > bottom:
+                continue
+            distance = abs(offset)
+            colour = _mix(view.accent, GREY, distance) if distance < 1 else _mix(GREY, DIM, min(1.0, distance - 1))
+            self._draw_text(image, view.values[index], font, ((left + right) // 2, y), colour, "centre")
+        # The wheel's values scroll under the area round it rather than over it.
+        image.paste(background, (left, 0, right, top))
+        image.paste(background, (left, bottom, right, _HEIGHT))
+        arrows_x = right + 10 if right + 10 < _WIDTH else None
+        if arrows_x is not None:
+            nearest = round(view.position)
+            up_colour = GREY if nearest > 0 else DIM
+            down_colour = GREY if nearest < len(view.values) - 1 else DIM
+            self._paste_icon(image, "up", 12, (arrows_x, middle - 12), up_colour)
+            self._paste_icon(image, "down", 12, (arrows_x, middle + 12), down_colour)
+
+    def _draw_histogram(self, image: Image.Image, frame: numpy.ndarray, box: Tuple[int, int, int, int]) -> None:
+        """Draws the preview's brightness histogram; the brightest bin shows red when highlights clip."""
+        left, top, right, bottom = box
+        levels = frame[..., 1].astype(numpy.uint16) * _HISTOGRAM_BINS >> 8
+        counts = numpy.bincount(levels.ravel(), minlength=_HISTOGRAM_BINS)
+        # Square roots of the counts, so sparse shadows and highlights still show.
+        heights = numpy.rint(numpy.sqrt(counts / max(1, counts.max())) * (bottom - top)).astype(int)
+        pitch = (right - left) // _HISTOGRAM_BINS
+        image.paste(RULE, (left, bottom, left + pitch * _HISTOGRAM_BINS, bottom + 1))
+        for index, height in enumerate(heights.tolist()):
+            if height == 0:
+                continue
+            colour = RED if index == _HISTOGRAM_BINS - 1 else GREY
+            x = left + index * pitch
+            image.paste(colour, (x, bottom - height, x + pitch - 1, bottom))
+
+    def _draw_page_dots(self, image: Image.Image, count: int, selected: int, colour: Colour) -> None:
+        left = (_WIDTH - (count * 7 - 3)) // 2
+        for index in range(count):
+            self._paste_mask(image, icons.disc(4), (left + index * 7, 73), colour if index == selected else DIM)
+
+    def _paste_frame(self, image: Image.Image, frame: Optional[numpy.ndarray]) -> Tuple[int, int, int, int]:
+        """Pastes frame centred in PREVIEW_BOX and returns the box it covers; all of it when there is none."""
+        box_width, box_height = PREVIEW_BOX
+        if frame is None:
+            return 0, 0, box_width, box_height
+        height, width = frame.shape[:2]
+        left, top = (box_width - width) // 2, (box_height - height) // 2
+        image.paste(Image.fromarray(frame), (left, top))
+        return left, top, left + width, top + height
+
+    def _draw_text(self, image: Image.Image, text: str, font: str, anchor: Tuple[int, int], colour: Colour,
+                   align: str = "left") -> int:
+        """Draws text with its top at anchor's y and its left, centre or right at anchor's x; returns its width."""
+        mask = self._text(text, font)
+        x, y = anchor
+        width = mask.size[0]
+        if align == "centre":
+            x -= width // 2
+        elif align == "right":
+            x -= width
+        image.paste(colour, (x, y), mask)
+        return width
+
+    def _text(self, text: str, font: str) -> Image.Image:
+        key = (text, font)
+        mask = self._texts.get(key)
+        if mask is None:
+            # Timers and free space make an open-ended set; start again rather than grow forever.
+            if len(self._texts) > 400:
+                self._texts.clear()
+            mask = Image.new("L", self._fonts[font].getsize(text))
+            ImageDraw.Draw(mask).text((0, 0), text, font=self._fonts[font], fill=255)
+            self._texts[key] = mask
+        return mask
+
+    def _paste_icon(self, image: Image.Image, name: str, size: int, centre: Tuple[int, int], colour: Colour) -> None:
+        self._paste_mask(image, icons.icon(name, size), (centre[0] - size // 2, centre[1] - size // 2), colour)
+
+    def _paste_mask(self, image: Image.Image, mask: Image.Image, corner: Tuple[int, int], colour: Colour) -> None:
+        image.paste(colour, corner, mask)
+
+
+def _draw_hold(image: Image.Image, hold: float) -> None:
+    """Draws a bar filling along the foot of the screen while a hold on the button closes the menu."""
+    if hold > 0:
+        image.paste(ACCENT, (0, _HEIGHT - 2, round(_WIDTH * min(1.0, hold)), _HEIGHT))
+
+
+def _tint(image: Image.Image, box: Tuple[int, int, int, int], colour: Colour, strength: float) -> None:
+    """Blends colour over box, strength 0 leaving it as it is and 1 covering it."""
+    left, top, right, bottom = box
+    image.paste(colour, box, Image.new("L", (right - left, bottom - top), round(255 * strength)))
+
+
+def _mix(start: Colour, end: Colour, amount: float) -> Colour:
+    return tuple(round(a + (b - a) * amount) for a, b in zip(start, end))  # type: ignore[return-value]
+
+
+def _scale(colour: Colour, amount: float) -> Colour:
+    return _mix(BLACK, colour, amount)

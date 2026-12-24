@@ -11,14 +11,14 @@ from typing import Optional
 from .camera import Camera, CameraError
 from .events import Event, EventKind
 from .link import CaptureStatus, Command, UiConnection
-from .settings import PHOTO, SettingsFile
+from .settings import PHOTO, Settings, SettingsFile
 from .storage import MediaStore, stream_path
 
 logger = logging.getLogger(__name__)
 
 STATUS_INTERVAL = 1.0  # s between status updates when nothing changes, for the free space
 NOTICE_TIME = 3.0  # s an error stays on screen
-LONG_EXPOSURE_US = 1000000  # photos with exposures from this long show a notice while the camera is busy
+LONG_EXPOSURE_US = 1000000  # photos with exposures from this long report exposing_since while they take
 _EXTENSIONS = {"jpeg": "jpg", "png": "png"}
 
 
@@ -40,6 +40,7 @@ class CaptureService:
         self._button_capture: Optional[str] = None  # file started by the latest button press
         self._recording_path: Optional[str] = None
         self._recording_since: Optional[float] = None
+        self._exposing_since: Optional[float] = None
         self._last_capture = ""
         self._notice = ""
         self._notice_until = 0.0
@@ -89,8 +90,8 @@ class CaptureService:
             self._button_capture = None if self._port_connected else self._trigger()
         elif command is Command.UNDO_BUTTON:
             self._discard_button_capture()
-        elif command is Command.STEP_SETTING:
-            self._step_setting(*argument)
+        elif command is Command.APPLY_SETTINGS:
+            self._apply_settings(argument)
         elif command is Command.ZOOM:
             self._camera.set_zoom(argument)
         elif command is Command.POWER_OFF:
@@ -113,7 +114,7 @@ class CaptureService:
     def _capture_photo(self) -> Optional[str]:
         settings = self._camera.settings
         if settings.shutter_us >= LONG_EXPOSURE_US:
-            self._show_notice("Exposing", settings.shutter_us / 1000000)
+            self._exposing_since = time.monotonic()
             self._publish_status()
         try:
             data = self._camera.capture_photo()
@@ -121,6 +122,8 @@ class CaptureService:
             logger.error("Photo failed: %s", error)
             self._show_notice("Photo err", NOTICE_TIME)
             return None
+        finally:
+            self._exposing_since = None
         self._notice_until = 0.0
         path = self._store.new_path(_EXTENSIONS[settings.image_format])
         self._store.save(path, data)
@@ -167,15 +170,14 @@ class CaptureService:
         if self._last_capture == _name(path):
             self._last_capture = ""
 
-    def _step_setting(self, name: str, steps: int) -> None:
-        settings = self._camera.settings
-        stepped = settings.stepped(name, steps)
-        if stepped == settings:
+    def _apply_settings(self, settings: Settings) -> None:
+        current = self._camera.settings
+        if settings == current:
             return
-        if stepped.mode != settings.mode and self._recording_path is not None:
+        if settings.mode != current.mode and self._recording_path is not None:
             self._stop_recording()
-        self._camera.apply(stepped)
-        self._settings_file.save(stepped)
+        self._camera.apply(settings)
+        self._settings_file.save(settings)
 
     def _show_notice(self, text: str, duration: float) -> None:
         self._notice = text
@@ -187,6 +189,7 @@ class CaptureService:
             settings=self._camera.settings,
             port_connected=self._port_connected,
             recording_since=self._recording_since,
+            exposing_since=self._exposing_since,
             last_capture=self._last_capture,
             notice=self._notice,
             notice_until=self._notice_until,

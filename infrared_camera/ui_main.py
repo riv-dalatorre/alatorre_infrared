@@ -29,7 +29,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, request_quit)
     signal.signal(signal.SIGINT, request_quit)
     screen = Screen(Display())
-    screen.show_message(["Starting"])
+    screen.show_splash()
     try:
         with contextlib.ExitStack() as stack:
             capture = CaptureConnection(events)

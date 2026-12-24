@@ -6,25 +6,29 @@ import enum
 import logging
 import queue
 import time
-from typing import Any, Callable, List, Optional, Union
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy
 
+from . import icons
+from .animation import Tween
 from .events import Event, EventKind
 from .link import CaptureConnection, CaptureStatus, Command
-from .screen import GREEN, GREY, RED, WHITE, Line, Screen
-from .settings import AUTO, PHOTO, VIDEO_FPS
+from .screen import ACCENT, RED, TOAST_TIME, EditorView, MenuEntry, Screen, ViewfinderView
+from .settings import AUTO, VIDEO, VIDEO_FPS, Settings
 
 logger = logging.getLogger(__name__)
 
 MENU_GESTURE_DETENTS = 5  # turned while the button is held: about 90 degrees on a 20-detent knob
 HOLD_TO_CLOSE_MENU = 1.0  # s
 MENU_TIMEOUT = 20.0  # s without input before the menu closes
-FRAME_INTERVAL = 0.1  # s between screen updates; drawing one takes ~35 ms of the single CPU
-IDLE_REFRESH_INTERVAL = 0.5  # s between updates when nothing changes, as during long exposures
-FLASH_TIME = 0.2  # s the preview is outlined after each new photo or recording
+ANIMATION_INTERVAL = 1 / 30  # s between frames while something moves; the panel takes ~36 ms a full frame
+TICK_INTERVAL = 0.1  # s between frames while a clock or spinner shows
+IDLE_INTERVAL = 0.5  # s between frames otherwise
+SLIDE_TIME = 0.18  # s the menu or a value wheel takes to follow a turn
+REVEAL_TIME = 0.22  # s the menu takes to open
 FOCUS_ZOOMS = (2, 4, 8)
-POWER_OFF_MESSAGE = ("Powering off", "Switch off once", "the LED stays off")
+POWER_OFF_LINES = ("Powering off", "Switch off once", "the LED stays off")
 
 
 class _View(enum.Enum):
@@ -39,8 +43,17 @@ class _Choice:
     """A menu item that edits a setting."""
 
     title: str
+    icon: str
     setting: str
     label: Callable[[Any], str]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Action:
+    """A menu item that does something when selected."""
+
+    title: str
+    icon: str
 
 
 def _iso_label(iso: int) -> str:
@@ -60,16 +73,17 @@ def _ir_balance_label(ir_balance: bool) -> str:
 
 
 _FORMAT_LABELS = {"jpeg": "JPG", "png": "PNG"}
-_ISO = _Choice("ISO", "iso", _iso_label)
-_SHUTTER = _Choice("Shutter", "shutter_us", _shutter_label)
-_MODE = _Choice("Mode", "mode", str.capitalize)
-_SIZE = _Choice("Size", "photo_size", str)
-_FORMAT = _Choice("Format", "image_format", _FORMAT_LABELS.__getitem__)
-_IR_BALANCE = _Choice("IR bal.", "ir_balance", _ir_balance_label)
-_FOCUS = "Focus"
-_POWER_OFF = "Power"
-_EXIT = "Exit"
-_MenuItem = Union[_Choice, str]
+_ISO = _Choice("ISO", "iso", "iso", _iso_label)
+_SHUTTER = _Choice("Shutter", "shutter", "shutter_us", _shutter_label)
+_MODE = _Choice("Mode", "camera", "mode", str.capitalize)
+_SIZE = _Choice("Photo size", "size", "photo_size", str)
+_FORMAT = _Choice("Format", "format", "image_format", _FORMAT_LABELS.__getitem__)
+_IR_BALANCE = _Choice("IR balance", "balance", "ir_balance", _ir_balance_label)
+_FOCUS = _Action("Focus", "focus")
+_POWER_OFF = _Action("Power off", "power")
+_EXIT = _Action("Exit", "exit")
+_EXPOSURE_ITEMS = (_ISO, _SHUTTER)  # edited beside the preview, to see their effect
+_MenuItem = Union[_Choice, _Action]
 
 
 class Ui:
@@ -78,22 +92,28 @@ class Ui:
     In the viewfinder, a press is reported to the capture service, which takes a photo or starts or
     stops recording unless the side port has a plug in. Holding the button and turning the knob
     opens the menu, and tells the service to discard whatever that press started.
+
+    Input redraws the screen at once. Settings show their new value as soon as they are chosen,
+    before the capture service confirms it.
     """
 
     def __init__(self, screen: Screen, capture: CaptureConnection) -> None:
         self._screen = screen
         self._capture = capture
         self._status: Optional[CaptureStatus] = None  # None until the capture service reports
+        self._requested: Optional[Settings] = None  # sent to the capture service but not yet confirmed
         self._frame: Optional[numpy.ndarray] = None
         self._view = _View.VIEWFINDER
-        self._menu_index = 0
+        self._menu_scroll = Tween(0, SLIDE_TIME)  # target: the selected item's index, unwrapped
+        self._menu_reveal = Tween(0, REVEAL_TIME)
+        self._wheel = Tween(0, SLIDE_TIME)  # target: the index of the edited item's value
         self._zoom_index = 1
         self._power_off_chosen = False
         self._powering_off = False
         self._press_time: Optional[float] = None  # when the button went down; None once released or used up
         self._press_turns = 0  # detents turned while the button is down
         self._last_input = 0.0
-        self._flash_until = 0.0
+        self._capture_time = float("-inf")  # when the newest file appeared
         self._needs_render = True
         self._last_render = 0.0
         self._running = True
@@ -105,12 +125,14 @@ class Ui:
                 self._close_menu()
             self._render_when_due()
         if not self._powering_off:
-            self._screen.show_message(["Camera", "stopped"])
+            self._screen.show_message(["Camera stopped"], icon="power")
 
     def _handle_events(self, events: "queue.SimpleQueue[Event]") -> None:
-        """Waits for an event until the next screen update is due, then handles every pending one."""
+        """Waits for an event until the next frame is due, then handles every pending one."""
+        now = time.monotonic()
+        wait = 0.0 if self._needs_render else max(0.0, self._last_render + self._frame_interval(now) - now)
         try:
-            event = events.get(timeout=FRAME_INTERVAL if self._needs_render else IDLE_REFRESH_INTERVAL)
+            event = events.get(timeout=wait)
         except queue.Empty:
             return
         while True:
@@ -121,14 +143,17 @@ class Ui:
                 return
 
     def _handle(self, event: Event) -> None:
-        self._needs_render = True
         if event.kind is EventKind.PREVIEW:
             self._frame = event.value
-        elif event.kind is EventKind.STATUS:
+            self._needs_render = self._needs_render or self._shows_preview()
+            return
+        self._needs_render = True
+        if event.kind is EventKind.STATUS:
             self._on_status(event.value)
         elif event.kind is EventKind.DISCONNECTED:
             logger.warning("Capture service disconnected")
             self._status = None
+            self._requested = None
             self._frame = None
             self._close_menu()
         elif event.kind is EventKind.QUIT:
@@ -144,8 +169,10 @@ class Ui:
         if self._status is None:
             logger.info("Capture service connected")
         elif status.last_capture and status.last_capture != self._status.last_capture:
-            self._flash_until = time.monotonic() + FLASH_TIME
+            self._capture_time = time.monotonic()
         self._status = status
+        if status.settings == self._requested:
+            self._requested = None
 
     def _on_button(self, pressed: bool) -> None:
         now = time.monotonic()
@@ -162,10 +189,11 @@ class Ui:
         if now - press_time >= HOLD_TO_CLOSE_MENU:
             self._close_menu()
         else:
-            self._select()
+            self._select(now)
 
     def _on_turn(self, detents: int) -> None:
-        self._last_input = time.monotonic()
+        now = time.monotonic()
+        self._last_input = now
         if self._view is _View.VIEWFINDER:
             if self._press_time is None:
                 return
@@ -173,120 +201,181 @@ class Ui:
             if self._press_turns >= MENU_GESTURE_DETENTS:
                 self._press_time = None  # used up: releasing it does nothing
                 self._capture.send(Command.UNDO_BUTTON)
-                self._view = _View.MENU
+                self._open_menu(now)
         elif self._view is _View.MENU:
-            self._menu_index = (self._menu_index + detents) % len(self._menu_items())
+            self._menu_scroll.set(self._menu_scroll.target + detents, now)
         elif self._view is _View.EDIT:
             self._edit(detents)
         else:
             self._zoom_index = max(0, min(len(FOCUS_ZOOMS) - 1, self._zoom_index + detents))
             self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
 
-    def _select(self) -> None:
+    def _open_menu(self, now: float) -> None:
+        self._view = _View.MENU
+        self._menu_scroll.jump(self._selected_index())
+        self._menu_reveal.jump(0)
+        self._menu_reveal.set(1, now)
+
+    def _select(self, now: float) -> None:
         """Acts on a short press in the menu."""
-        item = self._menu_items()[self._menu_index]
+        item = self._selected_item()
         if self._view is _View.FOCUS:
             self._capture.send(Command.ZOOM, 1)
             self._view = _View.MENU
         elif self._view is _View.EDIT:
-            if item == _POWER_OFF and self._power_off_chosen:
+            if item is _POWER_OFF and self._power_off_chosen:
                 self._capture.send(Command.POWER_OFF)
                 self._powering_off = True
             else:
                 self._view = _View.MENU
-        elif item == _FOCUS:
+        elif item is _FOCUS:
             self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
             self._view = _View.FOCUS
-        elif item == _EXIT:
+        elif item is _EXIT:
             self._close_menu()
         else:
             self._power_off_chosen = False
             self._view = _View.EDIT
+            self._wheel.jump(self._wheel_values(item)[1])
 
     def _edit(self, detents: int) -> None:
-        item = self._menu_items()[self._menu_index]
-        if item == _POWER_OFF:
+        item = self._selected_item()
+        if item is _POWER_OFF:
             self._power_off_chosen = detents > 0
-        else:
-            self._capture.send(Command.STEP_SETTING, (item.setting, detents))
+            return
+        settings = self._settings()
+        changed = settings.stepped(item.setting, detents)
+        if changed == settings:
+            return
+        self._requested = changed
+        self._capture.send(Command.APPLY_SETTINGS, changed)
+        # A new mode adds or removes items, so put the selection back on this one.
+        self._menu_scroll.jump(self._menu_items().index(item))
 
     def _close_menu(self) -> None:
         if self._view is _View.FOCUS:
             self._capture.send(Command.ZOOM, 1)
         self._view = _View.VIEWFINDER
 
+    def _settings(self) -> Settings:
+        """The settings to show: the latest chosen, or else the capture service's."""
+        return self._requested or self._status.settings
+
     def _menu_items(self) -> List[_MenuItem]:
         items: List[_MenuItem] = [_ISO, _SHUTTER, _MODE]
-        if self._status.settings.mode == PHOTO:
+        if self._settings().mode != VIDEO:
             items += [_SIZE, _FORMAT]
         return items + [_IR_BALANCE, _FOCUS, _POWER_OFF, _EXIT]
 
+    def _selected_index(self) -> int:
+        return round(self._menu_scroll.target) % len(self._menu_items())
+
+    def _selected_item(self) -> _MenuItem:
+        return self._menu_items()[self._selected_index()]
+
+    def _wheel_values(self, item: _MenuItem) -> Tuple[List[str], int]:
+        """Returns the labels of item's choices and the index of the current one."""
+        if item is _POWER_OFF:
+            return ["No", "Yes"], int(self._power_off_chosen)
+        settings = self._settings()
+        choices = settings.choices(item.setting)
+        return [item.label(choice) for choice in choices], choices.index(getattr(settings, item.setting))
+
+    def _shows_preview(self) -> bool:
+        if self._view is _View.EDIT:
+            return self._selected_item() in _EXPOSURE_ITEMS
+        return self._view in (_View.VIEWFINDER, _View.FOCUS)
+
+    def _frame_interval(self, now: float) -> float:
+        """How soon the screen next changes when nothing happens."""
+        moving = (self._menu_scroll.moving(now) or self._menu_reveal.moving(now) or self._wheel.moving(now)
+                  or now - self._capture_time < TOAST_TIME)
+        holding = self._press_time is not None and self._view is not _View.VIEWFINDER
+        if moving or holding:
+            return ANIMATION_INTERVAL
+        status = self._status
+        if status is None or status.recording_since is not None or status.exposing_since is not None:
+            return TICK_INTERVAL
+        return IDLE_INTERVAL
+
     def _render_when_due(self) -> None:
-        elapsed = time.monotonic() - self._last_render
-        if elapsed < FRAME_INTERVAL or (not self._needs_render and elapsed < IDLE_REFRESH_INTERVAL):
-            return
         now = time.monotonic()
+        if not self._needs_render and now - self._last_render < self._frame_interval(now):
+            return
         if self._powering_off:
-            self._screen.show_message(POWER_OFF_MESSAGE)
+            self._screen.show_message(POWER_OFF_LINES, RED, icon="power")
         elif self._status is None:
-            self._screen.show_message(["Waiting for", "camera"])
+            self._screen.show_message(["Waiting for camera"], spinner_step=_spinner_step(now))
         elif self._view is _View.VIEWFINDER:
-            border = WHITE if now < self._flash_until else None
-            self._screen.show(self._frame, self._status_lines(now), border=border)
+            self._screen.show_viewfinder(self._viewfinder_view(now))
+        elif self._view is _View.MENU:
+            entries = self._menu_entries()
+            self._screen.show_menu(entries, self._menu_scroll.value(now), self._menu_reveal.value(now), self._hold(now))
+        elif self._view is _View.EDIT:
+            self._screen.show_editor(self._editor_view(now))
         else:
-            self._screen.show(self._frame, self._menu_lines(), meter=self._meter())
+            zoom = FOCUS_ZOOMS[self._zoom_index]
+            self._screen.show_focus(self._frame, "%dx" % zoom, self._zoom_index, len(FOCUS_ZOOMS), self._hold(now))
         self._last_render = now
         self._needs_render = False
 
-    def _status_lines(self, now: float) -> List[Line]:
+    def _viewfinder_view(self, now: float) -> ViewfinderView:
         status = self._status
-        settings = status.settings
-        lines = []
-        if now < status.notice_until:
-            lines.append(Line(status.notice, RED))
-        if status.write_failed:
-            lines.append(Line("Save err", RED))
-        if status.recording_since is not None:
-            lines.append(Line("●%d:%02d" % divmod(int(now - status.recording_since), 60), RED, large=True))
-        else:
-            lines.append(Line(settings.mode.upper(), large=True))
-        if settings.iso == AUTO and settings.shutter_us == AUTO:
-            lines.append(Line("AUTO", GREEN))
-        else:
-            lines.append(Line("ISO " + _iso_label(settings.iso)))
-            lines.append(Line("T " + _shutter_label(settings.shutter_us)))
-        if settings.mode == PHOTO:
-            lines.append(Line("%s %s" % (settings.photo_size, _FORMAT_LABELS[settings.image_format])))
-        else:
-            lines.append(Line("1080p%d" % VIDEO_FPS))
-        lines.append(Line("Trig EXT" if status.port_connected else "Trig BTN", GREEN))
-        if status.last_capture:
-            lines.append(Line(status.last_capture, GREY))
-        lines.append(Line(_size_label(status.free_bytes) + " free", GREY))
-        return lines
+        settings = self._settings()
+        video = settings.mode == VIDEO
+        return ViewfinderView(
+            frame=self._frame,
+            video=video,
+            headline="1080p" if video else settings.photo_size,
+            detail="%d fps" % VIDEO_FPS if video else _FORMAT_LABELS[settings.image_format],
+            iso=None if settings.iso == AUTO else str(settings.iso),
+            shutter=None if settings.shutter_us == AUTO else _shutter_label(settings.shutter_us),
+            ir_balance=settings.ir_balance,
+            external_trigger=status.port_connected,
+            free=_size_label(status.free_bytes),
+            write_failed=status.write_failed,
+            recording=None if status.recording_since is None else now - status.recording_since,
+            exposing=None if status.exposing_since is None else now - status.exposing_since,
+            notice=status.notice if now < status.notice_until else "",
+            last_capture=status.last_capture,
+            since_capture=now - self._capture_time,
+            gesture=self._press_turns / MENU_GESTURE_DETENTS if self._press_time is not None else 0.0,
+        )
 
-    def _menu_lines(self) -> List[Line]:
-        if self._view is _View.FOCUS:
-            return [Line("Focus", GREY), Line("%dx" % FOCUS_ZOOMS[self._zoom_index], GREEN, large=True)]
-        items = self._menu_items()
-        item = items[self._menu_index]
-        editing = self._view is _View.EDIT
-        position = Line("%d/%d" % (self._menu_index + 1, len(items)), GREY)
-        if isinstance(item, _Choice):
-            value = item.label(getattr(self._status.settings, item.setting))
-            return [Line(item.title, GREY), Line(value, GREEN if editing else WHITE, large=True), position]
-        if item == _POWER_OFF and editing:
-            answer = Line("Yes", RED, large=True) if self._power_off_chosen else Line("No", GREEN, large=True)
-            return [Line("Power off", GREY), answer, position]
-        return [Line("Menu", GREY), Line(item, large=True), position]
+    def _menu_entries(self) -> Sequence[MenuEntry]:
+        settings = self._settings()
+        return [
+            MenuEntry(item.title, item.icon, item.label(getattr(settings, item.setting)))
+            if isinstance(item, _Choice) else MenuEntry(item.title, item.icon, "")
+            for item in self._menu_items()
+        ]
 
-    def _meter(self) -> Optional[float]:
-        """Mean preview brightness from 0 to 1 while ISO or shutter is selected, otherwise None."""
-        if self._view is _View.FOCUS or self._frame is None:
-            return None
-        if self._menu_items()[self._menu_index] not in (_ISO, _SHUTTER):
-            return None
-        return float(self._frame.mean()) / 255
+    def _editor_view(self, now: float) -> EditorView:
+        item = self._selected_item()
+        values, index = self._wheel_values(item)
+        self._wheel.set(index, now)  # follows the shown value, whether chosen here or confirmed later
+        danger = item is _POWER_OFF and self._power_off_chosen
+        preview = item in _EXPOSURE_ITEMS
+        return EditorView(
+            title=item.title,
+            icon=item.icon,
+            values=values,
+            position=self._wheel.value(now),
+            accent=RED if danger else ACCENT,
+            preview=preview,
+            frame=self._frame if preview else None,
+            hold=self._hold(now),
+        )
+
+    def _hold(self, now: float) -> float:
+        """Progress of the current press towards HOLD_TO_CLOSE_MENU, from 0 to 1."""
+        if self._press_time is None:
+            return 0.0
+        return min(1.0, (now - self._press_time) / HOLD_TO_CLOSE_MENU)
+
+
+def _spinner_step(now: float) -> int:
+    return int(now * icons.SPINNER_STEPS) % icons.SPINNER_STEPS  # a turn a second
 
 
 def _size_label(size_bytes: int) -> str:
