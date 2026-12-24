@@ -10,6 +10,9 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/python3 -m infrared_camera.capture_main
 Restart=on-failure
 RestartSec=2
+# Stopping finishes a photo under way, which takes minutes with the longest exposures, and the queued
+# photos. A video mux under way is stopped with the service; the next start muxes the video again.
+TimeoutStopSec=240
 
 [Install]
 WantedBy=multi-user.target

@@ -107,7 +107,8 @@ class CaptureService:
             logger.info("Deleted %s", argument)
         elif command is Command.POWER_OFF:
             logger.info("Powering off")
-            # systemd then stops this service, which finishes any recording and queued writes.
+            # systemd then stops this service, which finishes any recording and queued photos. A video
+            # whose mux that cuts short is muxed at the next start.
             result = subprocess.run(["sudo", "systemctl", "poweroff"], check=False)
             if result.returncode:
                 logger.error("Power off failed: systemctl exited with %d", result.returncode)
