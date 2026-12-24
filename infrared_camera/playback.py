@@ -279,6 +279,8 @@ class Playback:
         if self._player is not None and self._player_path == path:
             return self._player
         self._close_player()
+        if path in self._unplayable:
+            return None
         try:
             self._player = VideoPlayer(path, PREVIEW_BOX)
             self._player_path = path
