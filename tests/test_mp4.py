@@ -110,6 +110,17 @@ class Mp4VideoTest(unittest.TestCase):
         with self.assertRaises(Mp4Error):
             self.open(b"not an mp4 file")
 
+    def test_raises_mp4_error_when_the_header_has_no_frame_rate_or_size(self) -> None:
+        # Where each field lies from the start of its box's type: mdhd's after version, flags and two times.
+        for field, box_type, offset in (("time scale", b"mdhd", 16), ("width and height", b"avc1", 28)):
+            with self.subTest(field=field):
+                data = bytearray(mp4(FRAMES, KEYFRAMES))
+                at = data.rfind(box_type) + offset  # the last match: the ftyp box names avc1 too
+                data[at:at + 4] = bytes(4)
+
+                with self.assertRaises(Mp4Error):
+                    self.open(bytes(data))
+
 
 if __name__ == "__main__":
     unittest.main()

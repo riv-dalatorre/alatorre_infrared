@@ -132,7 +132,8 @@ class PhotoLoader:
         except BrokenProcessPool:
             logger.error("Photo worker stopped while rendering %s", job.path)
             self._executor = None  # started again for the next render
-        except (OSError, ValueError, MemoryError) as error:
+        # Pillow raises SyntaxError for some corrupt files, such as a PNG chunk with the wrong length.
+        except (OSError, ValueError, MemoryError, SyntaxError, Image.DecompressionBombError) as error:
             logger.warning("Cannot render %s: %s", job.path, error)
             self._failed.add(job.path)
         self._start_wanted()
@@ -201,6 +202,8 @@ def embedded_thumbnail(path: str) -> Optional[Image.Image]:
                 marker, length = struct.unpack(">2sH", file.read(4))
                 if marker == _START_OF_SCAN:
                     return None  # the image data starts: no EXIF segment before it
+                if length < 2:
+                    return None  # corrupt: a segment's length counts its own two bytes
                 segment = file.read(length - 2)
                 if marker == _EXIF_SEGMENT:
                     break
@@ -210,7 +213,7 @@ def embedded_thumbnail(path: str) -> Optional[Image.Image]:
             return None
         with Image.open(io.BytesIO(segment[start:end + 2])) as image:
             return image.convert("RGB")
-    except (OSError, struct.error):
+    except (OSError, struct.error, Image.DecompressionBombError):
         return None
 
 

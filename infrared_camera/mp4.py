@@ -136,6 +136,8 @@ def _parse_avcc(stsd: bytes) -> Tuple[Tuple[int, int], int, List[bytes]]:
     if kind != b"avc1":
         raise Mp4Error("video is %r, not H.264" % kind)
     width, height = struct.unpack(">HH", entry[24:28])
+    if not width or not height:
+        raise Mp4Error("frame size %dx%d" % (width, height))
     avcc = _child(entry[_VISUAL_SAMPLE_ENTRY_SIZE:], b"avcC")
     length_size = (avcc[4] & 0x03) + 1
     parameter_sets = []
@@ -198,4 +200,6 @@ def _frame_rate(mdhd: bytes, stts: bytes) -> float:
     timescale_at = 20 if mdhd[0] == 1 else 12  # version 1 has 64-bit creation and modification times
     timescale = struct.unpack(">I", mdhd[timescale_at:timescale_at + 4])[0]
     delta = struct.unpack(">I", stts[12:16])[0]  # the first run's duration per frame
+    if not timescale:
+        raise Mp4Error("time scale 0")
     return timescale / delta

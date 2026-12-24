@@ -71,6 +71,11 @@ class EmbeddedThumbnailTest(unittest.TestCase):
 
         self.assertIsNone(embedded_thumbnail(path))
 
+    def test_returns_none_when_a_segment_length_is_too_short_to_count_itself(self) -> None:
+        path = self.write("AIR0001.jpg", b"\xff\xd8" + b"\xff\xe1" + struct.pack(">H", 0) + bytes(100))
+
+        self.assertIsNone(embedded_thumbnail(path))
+
 
 class PhotoLoaderTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -109,6 +114,17 @@ class PhotoLoaderTest(unittest.TestCase):
         self.settled_view(4, (0.375, 0.375))
 
         _, loading = self._loader.view(self._path, 4, (0.4375, 0.375))
+
+        self.assertFalse(loading)
+
+    def test_stops_loading_when_a_png_chunk_has_the_wrong_length(self) -> None:
+        with open(self._path, "r+b") as file:
+            data = file.read()
+            file.seek(data.find(b"IDAT") - 4)
+            file.write(struct.pack(">I", 5))
+
+        self.settled_view(1, CENTRE)
+        _, loading = self._loader.view(self._path, 1, CENTRE)
 
         self.assertFalse(loading)
 
