@@ -2,13 +2,19 @@ import io
 import os
 import struct
 import tempfile
+import time
 import unittest
+from typing import Tuple
 
 from PIL import Image
 
-from infrared_camera.photo_loader import embedded_thumbnail
+from infrared_camera.photo_loader import PhotoLoader, embedded_thumbnail
 
 THUMBNAIL_SIZE = (16, 12)
+PHOTO_SIZE = (400, 300)
+BOX = (40, 30)
+QUARTERS = {(0, 0): (255, 0, 0), (1, 0): (0, 255, 0), (0, 1): (0, 0, 255), (1, 1): (255, 255, 255)}  # by (column, row)
+RENDER_TIMEOUT = 30.0  # s, mostly starting the worker process
 
 
 def encoded(image: Image.Image, image_format: str) -> bytes:
@@ -53,6 +59,47 @@ class EmbeddedThumbnailTest(unittest.TestCase):
         path = self.write("AIR0001.png", encoded(Image.new("RGB", (64, 48)), "PNG"))
 
         self.assertIsNone(embedded_thumbnail(path))
+
+
+class PhotoLoaderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._sandbox = tempfile.TemporaryDirectory()
+        self._path = os.path.join(self._sandbox.name, "AIR0001.png")
+        photo = Image.new("RGB", PHOTO_SIZE)
+        for corner, colour in QUARTERS.items():
+            left, top = corner[0] * PHOTO_SIZE[0] // 2, corner[1] * PHOTO_SIZE[1] // 2
+            photo.paste(colour, (left, top, left + PHOTO_SIZE[0] // 2, top + PHOTO_SIZE[1] // 2))
+        photo.save(self._path)
+        self._loader = PhotoLoader(BOX)
+
+    def tearDown(self) -> None:
+        self._loader.close()
+        self._sandbox.cleanup()
+
+    def settled_view(self, zoom: int, centre: Tuple[float, float]) -> Image.Image:
+        """Returns the view once its render is done."""
+        deadline = time.monotonic() + RENDER_TIMEOUT
+        image, loading = self._loader.view(self._path, zoom, centre)
+        while loading and time.monotonic() < deadline:
+            time.sleep(0.02)
+            image, loading = self._loader.view(self._path, zoom, centre)
+        return image
+
+    def test_shows_the_quarter_about_the_centre_when_magnified_2x(self) -> None:
+        for corner, colour in QUARTERS.items():
+            with self.subTest(corner=corner):
+                centre = (0.25 + 0.5 * corner[0], 0.25 + 0.5 * corner[1])
+
+                image = self.settled_view(2, centre)
+
+                self.assertEqual(image.getpixel((image.size[0] // 2, image.size[1] // 2)), colour)
+
+    def test_shows_a_pan_within_the_rendered_margin_without_a_new_render(self) -> None:
+        self.settled_view(4, (0.375, 0.375))
+
+        _, loading = self._loader.view(self._path, 4, (0.4375, 0.375))
+
+        self.assertFalse(loading)
 
 
 if __name__ == "__main__":

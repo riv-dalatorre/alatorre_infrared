@@ -212,6 +212,14 @@ def _card(pen: _Pen) -> None:
         pen.rectangle((x, 3.5, x + 1.6, 7.5), ink=0)
 
 
+def _trash(pen: _Pen) -> None:
+    pen.line([(4, 6), (20, 6)], 2)
+    pen.line([(9.5, 5), (9.5, 3), (14.5, 3), (14.5, 5)], 1.6)
+    pen.polygon([(6, 8.5), (18, 8.5), (16.8, 21.5), (7.2, 21.5)])
+    for x in (10.2, 13.8):
+        pen.line([(x, 11.5), (x, 18.5)], 1.4, ink=0)
+
+
 def _record(pen: _Pen) -> None:
     pen.circle((12, 12), 8)
 
@@ -269,6 +277,7 @@ _DRAWINGS: Dict[str, Callable[[_Pen], None]] = {
     "plug": _plug,
     "button": _button,
     "card": _card,
+    "trash": _trash,
     "record": _record,
     "up": _up,
     "down": _down,

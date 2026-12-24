@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import logging
+import os
 import queue
 import time
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
@@ -21,7 +22,9 @@ from .storage import MEDIA_DIR
 
 logger = logging.getLogger(__name__)
 
-MENU_GESTURE_DETENTS = 5  # turned while the button is held, then released: about 90 degrees on a 20-detent knob
+# Turned while the button is held, then released, to open the menu, or in playback to delete: about
+# 90 degrees on a 20-detent knob.
+GESTURE_DETENTS = 5
 HOLD_TO_CLOSE_MENU = 1.0  # s
 MENU_TIMEOUT = 20.0  # s without input before the menu closes
 ANIMATION_INTERVAL = 1 / 30  # s between frames while something moves; the panel takes ~36 ms a full frame
@@ -39,6 +42,7 @@ class _View(enum.Enum):
     EDIT = enum.auto()  # turning changes the selected item
     FOCUS = enum.auto()  # magnified preview; turning changes the magnification
     PLAYBACK = enum.auto()  # photos and videos taken
+    DELETE = enum.auto()  # asks whether to delete the file playback shows
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,7 +100,8 @@ class Ui:
     In the viewfinder the button works the shutter: the capture service takes a photo on the press,
     or starts or stops recording on the release, unless the side port has a plug in. Holding the
     button, turning the knob and letting go opens the menu instead, discarding any photo that press took.
-    Playback, from the menu, browses the photos and videos taken; holding goes back a step.
+    Playback, from the menu, browses the photos and videos taken; holding goes back a step, and holding,
+    turning and letting go asks whether to delete the file shown.
 
     Input redraws the screen at once. Settings show their new value as soon as they are chosen,
     before the capture service confirms it.
@@ -115,6 +120,7 @@ class Ui:
         self._zoom_index = 1
         self._playback = Playback(MEDIA_DIR)
         self._power_off_chosen = False
+        self._delete_chosen = False
         self._powering_off = False
         self._press_time: Optional[float] = None  # when the button went down; None once released
         self._press_turns = 0  # detents turned while the button is down
@@ -181,7 +187,7 @@ class Ui:
             self._capture.send(Command.START_PREVIEW)  # a user interface that stopped in playback left it stopped
         elif status.last_capture and status.last_capture != self._status.last_capture:
             self._capture_time = time.monotonic()
-            if self._view is _View.PLAYBACK:
+            if self._view in (_View.PLAYBACK, _View.DELETE):
                 self._close_menu()  # the side port took a photo or started recording: show it happening
         self._status = status
         if status.settings == self._requested:
@@ -204,13 +210,18 @@ class Ui:
             return  # its press was ignored, or outlived the menu it was made in
         if self._view is _View.VIEWFINDER:
             self._release_in_viewfinder(now)
+        elif self._press_turns:  # turned in playback; a shorter turn is a delete given up on
+            if self._press_turns >= GESTURE_DETENTS and self._playback.selected() is not None:
+                self._open_delete()
         elif now - press_time < HOLD_TO_CLOSE_MENU:
             self._select(now)
+        elif self._view is _View.DELETE:
+            self._view = _View.PLAYBACK
         elif self._view is not _View.PLAYBACK or not self._playback.back():
             self._close_menu()
 
     def _release_in_viewfinder(self, now: float) -> None:
-        if self._press_turns >= MENU_GESTURE_DETENTS:
+        if self._press_turns >= GESTURE_DETENTS:
             if self._press_shutter:
                 self._capture.send(Command.UNDO_BUTTON)
             self._open_menu(now)
@@ -224,6 +235,10 @@ class Ui:
         if self._view is _View.VIEWFINDER:
             if self._press_time is not None:
                 self._press_turns += abs(detents)  # the menu opens on the release
+        elif self._view is _View.PLAYBACK and self._press_time is not None:
+            self._press_turns += abs(detents)  # deleting is asked on the release
+        elif self._view is _View.DELETE:
+            self._delete_chosen = detents > 0
         elif self._view is _View.MENU:
             self._menu_scroll.set(self._menu_scroll.target + detents, now)
         elif self._view is _View.EDIT:
@@ -246,6 +261,11 @@ class Ui:
         if self._view is _View.PLAYBACK:
             if not self._playback.press(now, recording=self._status.recording_since is not None):
                 self._close_menu()
+        elif self._view is _View.DELETE:
+            if self._delete_chosen:
+                self._capture.send(Command.DELETE_FILE, self._playback.selected())
+                self._playback.remove_selected()
+            self._view = _View.PLAYBACK
         elif self._view is _View.FOCUS:
             self._capture.send(Command.ZOOM, 1)
             self._view = _View.MENU
@@ -283,10 +303,16 @@ class Ui:
         # A new mode adds or removes items, so put the selection back on this one.
         self._menu_scroll.jump(self._menu_items().index(item))
 
+    def _open_delete(self) -> None:
+        self._playback.pause()
+        self._delete_chosen = False
+        self._wheel.jump(0)
+        self._view = _View.DELETE
+
     def _close_menu(self) -> None:
         if self._view is _View.FOCUS:
             self._capture.send(Command.ZOOM, 1)
-        elif self._view is _View.PLAYBACK:
+        elif self._view in (_View.PLAYBACK, _View.DELETE):
             self._playback.close()
             self._capture.send(Command.START_PREVIEW)
         self._view = _View.VIEWFINDER
@@ -362,7 +388,10 @@ class Ui:
             self._screen.show_editor(self._editor_view(now))
         elif self._view is _View.PLAYBACK:
             view = self._playback.view(now, recording=self._status.recording_since is not None)
-            self._screen.show_playback(dataclasses.replace(view, hold=self._hold(now), spinner_step=_spinner_step(now)))
+            self._screen.show_playback(dataclasses.replace(
+                view, hold=self._hold(now), gesture=self._gesture(), spinner_step=_spinner_step(now)))
+        elif self._view is _View.DELETE:
+            self._screen.show_editor(self._delete_view(now))
         else:
             zoom = FOCUS_ZOOMS[self._zoom_index]
             self._screen.show_focus(self._frame, "%dx" % zoom, self._zoom_index, len(FOCUS_ZOOMS), self._hold(now))
@@ -389,7 +418,7 @@ class Ui:
             notice=status.notice if now < status.notice_until else "",
             last_capture=status.last_capture,
             since_capture=now - self._capture_time,
-            gesture=min(1.0, self._press_turns / MENU_GESTURE_DETENTS) if self._press_time is not None else 0.0,
+            gesture=self._gesture(),
         )
 
     def _menu_entries(self) -> Sequence[MenuEntry]:
@@ -417,11 +446,31 @@ class Ui:
             hold=self._hold(now),
         )
 
+    def _delete_view(self, now: float) -> EditorView:
+        self._wheel.set(int(self._delete_chosen), now)
+        name = os.path.splitext(os.path.basename(self._playback.selected()))[0]
+        return EditorView(
+            title="Delete %s?" % name,
+            icon="trash",
+            values=["No", "Yes"],
+            position=self._wheel.value(now),
+            accent=RED if self._delete_chosen else ACCENT,
+            preview=False,
+            frame=None,
+            hold=self._hold(now),
+        )
+
     def _hold(self, now: float) -> float:
-        """Progress of the current press towards HOLD_TO_CLOSE_MENU, from 0 to 1."""
-        if self._press_time is None:
+        """Progress of the current press towards HOLD_TO_CLOSE_MENU, from 0 to 1; turning in playback stops it."""
+        if self._press_time is None or self._press_turns:
             return 0.0
         return min(1.0, (now - self._press_time) / HOLD_TO_CLOSE_MENU)
+
+    def _gesture(self) -> float:
+        """Progress of the current press's turn towards GESTURE_DETENTS, from 0 to 1."""
+        if self._press_time is None:
+            return 0.0
+        return min(1.0, self._press_turns / GESTURE_DETENTS)
 
 
 def _spinner_step(now: float) -> int:

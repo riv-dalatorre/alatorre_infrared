@@ -39,6 +39,7 @@ _CAROUSEL_SPACING = 40  # px between menu icons
 _HISTOGRAM_BINS = 15
 _SLIDE_GAP = 8  # px between photos sliding through the playback box
 _VALUE_ICON = 11  # px
+_MAP_SIZE = (24, 18)  # px of a magnified photo's map
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -103,11 +104,16 @@ class PlaybackView:
     value: str  # large text such as a magnification or a time; "" for none
     value_icon: str  # an icons.icon name drawn before value; "" for none
     progress: Optional[float]  # 0 to 1 along a bar under value; None for no bar
+    # The part of a magnified photo shown, as (left, top, right, bottom) in fractions of its width and
+    # height, for a map of it in the corner; None for none.
+    region: Optional[Tuple[float, float, float, float]]
     notice: str  # in red in place of value, such as an error; "" for none
     hints: Sequence[Tuple[str, str]]  # (icon, label) for what turning, pressing and holding do
     loading: bool  # a sharper image or the frame due is on its way
-    spinner_step: int
-    hold: float
+    # Timed by whoever shows the view:
+    spinner_step: int = 0
+    hold: float = 0.0
+    gesture: float = 0.0  # progress of the turn with the button held that deletes, 0 to 1
 
 
 class Screen:
@@ -140,9 +146,8 @@ class Screen:
             self._draw_banner(image, view.notice)
         elif view.last_capture and view.since_capture < TOAST_TIME:
             self._draw_toast(image, view.last_capture, view.since_capture)
-        if view.gesture > 0:
-            image.paste(ACCENT, (0, 0, round(PREVIEW_BOX[0] * view.gesture), 2))
         self._draw_status_panel(image, view)
+        _draw_gesture(image, view.gesture, ACCENT)
         self._display.show(image)
 
     def show_menu(self, entries: Sequence[MenuEntry], position: float, reveal: float, hold: float) -> None:
@@ -221,6 +226,8 @@ class Screen:
             corner = (PREVIEW_BOX[0] - 14, PREVIEW_BOX[1] - 14)
             self._paste_mask(image, icons.rounded_rectangle(12, 12, 6, line=2), corner, DIM)
             self._paste_mask(image, icons.spinner(12, view.spinner_step), corner, ACCENT)
+        if view.region is not None:
+            self._draw_map(image, view.region)
         image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
         image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
         self._draw_text(image, view.title, "body", (_PANEL_CENTRE, 2), WHITE, "centre")
@@ -238,6 +245,7 @@ class Screen:
             top = 48 + 10 * row
             self._paste_mask(image, icons.icon(hint_icon, 9), (_PANEL_TEXT_LEFT, top), ACCENT)
             self._draw_text(image, label, "tiny", (_PANEL_TEXT_LEFT + 12, top), GREY)
+        _draw_gesture(image, view.gesture, RED)
         _draw_hold(image, view.hold)
         self._display.show(image)
 
@@ -409,6 +417,19 @@ class Screen:
         if slide.video:
             self._paste_mask(box, icons.icon("video", 9), (shift + 3, 1), GREY)  # in the bar above the wide frame
 
+    def _draw_map(self, image: Image.Image, region: Tuple[float, float, float, float]) -> None:
+        """Draws a map of a 4:3 photo in the playback box's lower left corner, marking region on it."""
+        width, height = _MAP_SIZE
+        left, top = 4, PREVIEW_BOX[1] - height - 4
+        _tint(image, (left - 1, top - 1, left + width + 1, top + height + 1), BLACK, 0.6)
+        self._paste_mask(image, icons.rounded_rectangle(width, height, 0, line=1), (left, top), GREY)
+        # At least two pixels each way, so the most magnified view still shows.
+        view_left = left + min(width - 2, round(region[0] * width))
+        view_top = top + min(height - 2, round(region[1] * height))
+        view_right = max(view_left + 2, left + round(region[2] * width))
+        view_bottom = max(view_top + 2, top + round(region[3] * height))
+        image.paste(ACCENT, (view_left, view_top, view_right, view_bottom))
+
     def _draw_value(self, image: Image.Image, text: str, icon_name: str, top: int) -> None:
         """Draws an icon and large text side by side, centred in the panel; smaller text if it would not fit,
         and with no text a bigger icon alone."""
@@ -465,6 +486,12 @@ class Screen:
 
     def _paste_mask(self, image: Image.Image, mask: Image.Image, corner: Tuple[int, int], colour: Colour) -> None:
         image.paste(colour, corner, mask)
+
+
+def _draw_gesture(image: Image.Image, progress: float, colour: Colour) -> None:
+    """Draws a bar filling along the top of the screen as the knob turns with the button held."""
+    if progress > 0:
+        image.paste(colour, (0, 0, round(_WIDTH * progress), 2))
 
 
 def _draw_hold(image: Image.Image, hold: float) -> None:

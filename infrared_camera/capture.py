@@ -98,6 +98,10 @@ class CaptureService:
             self._camera.stop_preview()
         elif command is Command.START_PREVIEW:
             self._camera.start_preview()
+        elif command is Command.DELETE_FILE:
+            self._store.discard(argument)
+            self._forget(argument)
+            logger.info("Deleted %s", argument)
         elif command is Command.POWER_OFF:
             # systemd then stops this service, which finishes any recording and queued writes.
             subprocess.run(["sudo", "systemctl", "poweroff"], check=False)

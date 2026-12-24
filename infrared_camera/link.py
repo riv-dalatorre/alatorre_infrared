@@ -40,6 +40,7 @@ class Command(enum.Enum):
     ZOOM = enum.auto()  # argument: magnification of the preview
     STOP_PREVIEW = enum.auto()  # the screen shows no preview for a while, so stop spending CPU time on it
     START_PREVIEW = enum.auto()
+    DELETE_FILE = enum.auto()  # argument: the path of a photo or video chosen in playback
     POWER_OFF = enum.auto()
 
 

@@ -41,8 +41,13 @@ them says what turning, pressing and holding do.
 | In playback | Turn | Press | Hold 1 s and release |
 | --- | --- | --- | --- |
 | Browsing | Older / newer | Open the photo, or play the video | Back to the viewfinder |
-| A photo | Magnify about the centre, 1x to 32x | Back to browsing | Back to browsing |
+| A photo | Magnify, 1x to 32x, or pan across or down | At 1x back to browsing; magnified, switch turning between magnify, pan across and pan down | Back to browsing |
 | A video | Pause and step frame by frame | Play / pause | Back to browsing |
+
+A magnified photo shows a map of where the view is in its lower left corner.
+
+Holding the button, turning the knob about a quarter turn and letting go, anywhere in playback, asks
+whether to delete the file shown: turn to Yes and press to delete it, or press on No or hold to keep it.
 
 Videos don't play while recording, and a photo or recording from the side port closes playback.
 

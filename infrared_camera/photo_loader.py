@@ -1,7 +1,9 @@
-"""Photos at screen size, magnified about their centre: an embedded thumbnail at once, then a sharp render.
+"""Photos at screen size, magnified about any point: an embedded thumbnail at once, then a sharp render.
 
 Decoding is slow on a Pi Zero (a 12 MP JPEG takes 1.3 s at the 1/8 scale enough for the screen and 6.5 s
 in full, a PNG 9 s), so it runs in a background process at low priority, where it never delays a capture.
+A magnified render covers a view's width and height more than it shows on each side, so panning shows
+sharp at once while the render for further on is made.
 """
 from __future__ import annotations
 
@@ -13,24 +15,41 @@ import multiprocessing
 import os
 import struct
 from concurrent.futures.process import BrokenProcessPool
-from typing import Optional, OrderedDict, Set, Tuple
+from typing import NamedTuple, Optional, OrderedDict, Set, Tuple
 
 from PIL import Image
 
 logger = logging.getLogger(__name__)
 
+CENTRE = (0.5, 0.5)
 _WORKER_NICENESS = 10  # added to the UI's
-_RENDERS_KEPT = 64  # renders cached for going back to, about 25 kB each
+_PIXELS_KEPT = 1000000  # in renders cached for going back to, about 3 MB: a hundred photos, or a few magnified
+_THUMBNAILS_KEPT = 64  # about 25 kB each
+_MARGIN = 1.0  # views rendered beyond each side of a magnified view
+_PREFETCH_MARGIN = 0.5  # views of rendered margin left on a side when the next render starts
 _EXIF_SEGMENT = b"\xff\xe1"
 _START_OF_SCAN = b"\xff\xda"
 _JPEG_START = b"\xff\xd8"
 _JPEG_END = b"\xff\xd9"
 
-_Key = Tuple[str, int]  # (path, magnification)
+Region = Tuple[float, float, float, float]  # (left, top, right, bottom) in fractions of a photo's width and height
+_FULL: Region = (0.0, 0.0, 1.0, 1.0)
+
+
+class _Render(NamedTuple):
+    image: Image.Image
+    region: Region  # the part of the photo image shows
+    zoom: int  # image's magnification, 1 being the whole photo fitted to the size
+
+
+class _Job(NamedTuple):
+    path: str
+    zoom: int
+    region: Region
 
 
 class PhotoLoader:
-    """Renders photos to fit `size`, magnified about their centre by whole-number factors.
+    """Renders photos to fit `size`, magnified by whole-number factors about any point.
 
     A worker process starts on first use, taking a few seconds (0.7 s of it blocking the caller); close() ends it.
     """
@@ -38,33 +57,36 @@ class PhotoLoader:
     def __init__(self, size: Tuple[int, int]) -> None:
         self._size = size
         self._executor: Optional[concurrent.futures.ProcessPoolExecutor] = None
-        self._running: Optional[Tuple[_Key, concurrent.futures.Future]] = None
-        self._wanted: Optional[_Key] = None  # the latest render asked for and not yet started
-        self._renders: OrderedDict[_Key, Image.Image] = collections.OrderedDict()
+        self._running: Optional[Tuple[_Job, concurrent.futures.Future]] = None
+        self._wanted: Optional[_Job] = None  # the latest render asked for and not yet started
+        self._renders: OrderedDict[Tuple[str, int], _Render] = collections.OrderedDict()  # by (path, zoom)
         self._failed: Set[str] = set()
         self._thumbnails: OrderedDict[str, Optional[Image.Image]] = collections.OrderedDict()
         self._sharp_thumbnails: Set[str] = set()  # paths whose thumbnail is as sharp as a render
 
-    def view(self, path: str, zoom: int) -> Tuple[Optional[Image.Image], bool]:
-        """Returns the best image of path at zoom there is now, and whether a sharper one is on its way.
+    def view(self, path: str, zoom: int, centre: Tuple[float, float]) -> Tuple[Optional[Image.Image], bool]:
+        """Returns the best image there is now of path magnified zoom times about centre, and whether a
+        sharper one is on its way.
 
-        Until the render is done the image is a magnified lower-resolution one, or None if there is
+        centre is in fractions of the photo's width and height, and keeps view_region within the photo.
+        Until the render is done the image is a scaled one of another resolution, or None if there is
         nothing yet. A photo that cannot be decoded stays at its thumbnail, or None.
         """
         self._collect()
-        key = (path, zoom)
-        if key in self._renders:
-            self._renders.move_to_end(key)
-            return self._renders[key], False
+        region = view_region(zoom, centre)
+        render = self._renders.get((path, zoom))
+        if render is not None and _covers(render.region, region):
+            self._renders.move_to_end((path, zoom))
+            self._want(_Job(path, zoom, view_region(zoom, centre, _MARGIN)), view_region(zoom, centre, _PREFETCH_MARGIN))
+            return _crop(render, region, zoom), False
         thumbnail = self.thumbnail(path)
         if zoom == 1 and path in self._sharp_thumbnails:
             return thumbnail, False
+        approximation = self._approximation(path, zoom, region, thumbnail)
         if path in self._failed:
-            return thumbnail, False
-        if self._running is None or self._running[0] != key:
-            self._wanted = key
-            self._start_wanted()
-        return self._approximation(path, zoom, thumbnail), True
+            return approximation, False
+        self._want(_Job(path, zoom, view_region(zoom, centre, _MARGIN)), region)
+        return approximation, True
 
     def thumbnail(self, path: str) -> Optional[Image.Image]:
         """Returns the thumbnail embedded in a JPEG, fitted to the size, or None if there is none."""
@@ -73,7 +95,7 @@ class PhotoLoader:
             if thumbnail is not None and thumbnail.size[0] >= self._size[0]:
                 self._sharp_thumbnails.add(path)  # the camera embeds ones bigger than the screen; old photos have smaller
             self._thumbnails[path] = _fit(thumbnail, self._size)
-            if len(self._thumbnails) > _RENDERS_KEPT:
+            if len(self._thumbnails) > _THUMBNAILS_KEPT:
                 self._sharp_thumbnails.discard(self._thumbnails.popitem(last=False)[0])
         return self._thumbnails[path]
 
@@ -98,37 +120,67 @@ class PhotoLoader:
         """Keeps a finished render and starts the one wanted next."""
         if self._running is None or not self._running[1].done():
             return
-        (path, zoom), future = self._running
+        job, future = self._running
         self._running = None
         try:
-            self._renders[(path, zoom)] = future.result()
-            if len(self._renders) > _RENDERS_KEPT:
-                self._renders.popitem(last=False)
+            self._renders[(job.path, job.zoom)] = _Render(future.result(), job.region, job.zoom)
+            self._renders.move_to_end((job.path, job.zoom))
+            self._evict()
         except BrokenProcessPool:
-            logger.error("Photo worker stopped while rendering %s", path)
+            logger.error("Photo worker stopped while rendering %s", job.path)
             self._executor = None  # started again for the next render
         except (OSError, ValueError, MemoryError) as error:
-            logger.warning("Cannot render %s: %s", path, error)
-            self._failed.add(path)
+            logger.warning("Cannot render %s: %s", job.path, error)
+            self._failed.add(job.path)
+        self._start_wanted()
+
+    def _evict(self) -> None:
+        """Drops the least recently shown renders beyond _PIXELS_KEPT, keeping the newest."""
+        pixels = sum(render.image.size[0] * render.image.size[1] for render in self._renders.values())
+        while pixels > _PIXELS_KEPT and len(self._renders) > 1:
+            _, oldest = self._renders.popitem(last=False)
+            pixels -= oldest.image.size[0] * oldest.image.size[1]
+
+    def _want(self, job: _Job, needed: Region) -> None:
+        """Renders job next, unless a render of its photo and zoom covering needed is done or under way."""
+        done = self._renders.get((job.path, job.zoom))
+        if done is not None and _covers(done.region, needed):
+            return
+        if self._running is not None:
+            running = self._running[0]
+            if (running.path, running.zoom) == (job.path, job.zoom) and _covers(running.region, needed):
+                return
+        self._wanted = job
         self._start_wanted()
 
     def _start_wanted(self) -> None:
         if self._running is not None or self._wanted is None:
             return
-        key, self._wanted = self._wanted, None
+        job, self._wanted = self._wanted, None
         if self._executor is None:
             self._executor = concurrent.futures.ProcessPoolExecutor(
                 max_workers=1, mp_context=multiprocessing.get_context("spawn"),
                 initializer=os.nice, initargs=(_WORKER_NICENESS,))
-        self._running = (key, self._executor.submit(_render, key[0], key[1], self._size))
+        self._running = (job, self._executor.submit(_render, job.path, job.region, job.zoom, self._size))
 
-    def _approximation(self, path: str, zoom: int, thumbnail: Optional[Image.Image]) -> Optional[Image.Image]:
-        """Magnifies the most magnified render of path short of zoom, or else its thumbnail."""
-        renders = [(key[1], image) for key, image in self._renders.items() if key[0] == path and key[1] < zoom]
-        rendered_zoom, image = max(renders, key=lambda render: render[0], default=(1, thumbnail))
-        if image is None:
+    def _approximation(self, path: str, zoom: int, region: Region,
+                       thumbnail: Optional[Image.Image]) -> Optional[Image.Image]:
+        """Scales the most magnified render of path covering region, or else its thumbnail, to zoom."""
+        sources = [render for (render_path, _), render in self._renders.items()
+                   if render_path == path and _covers(render.region, region)]
+        if thumbnail is not None:
+            sources.append(_Render(thumbnail, _FULL, 1))
+        if not sources:
             return None
-        return _magnify(image, zoom / rendered_zoom, image.size)
+        return _crop(max(sources, key=lambda source: source.zoom), region, zoom)
+
+
+def view_region(zoom: int, centre: Tuple[float, float], margin: float = 0.0) -> Region:
+    """Returns the part of a photo shown magnified zoom times about centre, with margin views more on
+    each side, cut off at the photo's edges."""
+    half = (0.5 + margin) / zoom
+    x, y = centre
+    return max(0.0, x - half), max(0.0, y - half), min(1.0, x + half), min(1.0, y + half)
 
 
 def embedded_thumbnail(path: str) -> Optional[Image.Image]:
@@ -158,18 +210,22 @@ def embedded_thumbnail(path: str) -> Optional[Image.Image]:
 _decoded: Optional[Tuple[str, Image.Image]] = None
 
 
-def _render(path: str, zoom: int, size: Tuple[int, int]) -> Image.Image:
-    """Runs in the worker process: returns path magnified zoom times about its centre, fitted to size."""
+def _render(path: str, region: Region, zoom: int, size: Tuple[int, int]) -> Image.Image:
+    """Runs in the worker process: returns region of path at zoom times the scale that fits it all in size."""
     global _decoded
     with Image.open(path) as image:
-        full_width, full_height = image.size
-        needed_width = min(full_width, size[0] * zoom)
-        if _decoded is None or _decoded[0] != path or _decoded[1].size[0] < needed_width:
+        fitted = _fit_size(image.size, size)
+        scaled = (fitted[0] * zoom, fitted[1] * zoom)  # the whole photo's size at this zoom
+        if _decoded is None or _decoded[0] != path or _decoded[1].size[0] < min(image.size[0], scaled[0]):
             _decoded = None  # frees the last photo before decoding the next
             # JPEGs decode at the smallest of 1/8, 1/4, 1/2 or full scale that is still big enough.
-            image.draft("RGB", (size[0] * zoom, size[1] * zoom))
+            image.draft("RGB", scaled)
             _decoded = (path, image.convert("RGB"))
-    return _fit(_magnify(_decoded[1], zoom, _decoded[1].size), size)
+    decoded = _decoded[1]
+    left, top, right, bottom = region
+    box = (left * decoded.size[0], top * decoded.size[1], right * decoded.size[0], bottom * decoded.size[1])
+    output = (max(1, round((right - left) * scaled[0])), max(1, round((bottom - top) * scaled[1])))
+    return decoded.resize(output, Image.BILINEAR, box=box)
 
 
 def _forget() -> None:
@@ -178,18 +234,38 @@ def _forget() -> None:
     _decoded = None
 
 
-def _magnify(image: Image.Image, factor: float, size: Tuple[int, int]) -> Image.Image:
-    """Returns the centre 1/factor of image, scaled to size."""
-    width, height = image.size
-    crop_width, crop_height = width / factor, height / factor
-    left, top = (width - crop_width) / 2, (height - crop_height) / 2
-    box = (round(left), round(top), round(left + crop_width), round(top + crop_height))
-    return image.resize(size, Image.BILINEAR, box=box)
+def _covers(outer: Region, inner: Region) -> bool:
+    tolerance = 1e-6
+    return (outer[0] <= inner[0] + tolerance and outer[1] <= inner[1] + tolerance
+            and outer[2] >= inner[2] - tolerance and outer[3] >= inner[3] - tolerance)
+
+
+def _crop(render: _Render, region: Region, zoom: int) -> Image.Image:
+    """Returns the part of render showing region, scaled to zoom."""
+    width, height = render.image.size
+    left, top, right, bottom = render.region
+    x_scale, y_scale = width / (right - left), height / (bottom - top)  # pixels per photo width and height
+    box = ((region[0] - left) * x_scale, (region[1] - top) * y_scale,
+           (region[2] - left) * x_scale, (region[3] - top) * y_scale)
+    if zoom == render.zoom:
+        # Whole pixels of a constant size, so panning copies them exactly rather than resampling between them.
+        crop_width, crop_height = round(box[2] - box[0]), round(box[3] - box[1])
+        crop_left = min(max(0, round(box[0])), width - crop_width)
+        crop_top = min(max(0, round(box[1])), height - crop_height)
+        return render.image.crop((crop_left, crop_top, crop_left + crop_width, crop_top + crop_height))
+    factor = zoom / render.zoom
+    size = (max(1, round((box[2] - box[0]) * factor)), max(1, round((box[3] - box[1]) * factor)))
+    return render.image.resize(size, Image.BILINEAR, box=box)
+
+
+def _fit_size(size: Tuple[int, int], box: Tuple[int, int]) -> Tuple[int, int]:
+    """Returns the largest size of size's shape within box."""
+    scale = min(box[0] / size[0], box[1] / size[1])
+    return max(1, round(size[0] * scale)), max(1, round(size[1] * scale))
 
 
 def _fit(image: Optional[Image.Image], size: Tuple[int, int]) -> Optional[Image.Image]:
     """Returns image scaled to the largest size of its shape within size."""
     if image is None:
         return None
-    scale = min(size[0] / image.size[0], size[1] / image.size[1])
-    return image.resize((max(1, round(image.size[0] * scale)), max(1, round(image.size[1] * scale))), Image.BILINEAR)
+    return image.resize(_fit_size(image.size, size), Image.BILINEAR)
