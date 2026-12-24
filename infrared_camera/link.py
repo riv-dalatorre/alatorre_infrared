@@ -33,7 +33,8 @@ _RECONNECT_INTERVAL = 0.5  # s
 class Command(enum.Enum):
     """Requests from the user interface; COMMAND events carry (Command, argument)."""
 
-    BUTTON_PRESSED = enum.auto()  # the knob was pressed in the viewfinder
+    # The knob's button worked the shutter in the viewfinder: pressed in photo mode, released in video mode.
+    SHUTTER_BUTTON = enum.auto()
     UNDO_BUTTON = enum.auto()  # that press went on to open the menu, so any file it started is unwanted
     APPLY_SETTINGS = enum.auto()  # argument: the Settings to switch to
     ZOOM = enum.auto()  # argument: magnification of the preview

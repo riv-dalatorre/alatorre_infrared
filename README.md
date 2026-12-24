@@ -28,8 +28,9 @@ To update: `git pull && ./setup.sh`.
 
 | Action | Result |
 | --- | --- |
-| Press | Photo, or start/stop recording in video mode |
-| Hold and turn about 90° | Open the menu (anything that press started is discarded) |
+| Press | Photo |
+| Press and release in video mode | Start/stop recording |
+| Hold, turn about 90° and release | Open the menu (a photo that press took is discarded) |
 | In the menu: turn | Move between items |
 | In the menu: press | Edit the item; press again to finish |
 | In the menu: hold 1 s and release | Close the menu |

@@ -86,7 +86,7 @@ class CaptureService:
             self._running = False
 
     def _run_command(self, command: Command, argument: object) -> None:
-        if command is Command.BUTTON_PRESSED:
+        if command is Command.SHUTTER_BUTTON:
             self._button_capture = None if self._port_connected else self._trigger()
         elif command is Command.UNDO_BUTTON:
             self._discard_button_capture()

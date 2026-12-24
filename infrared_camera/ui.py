@@ -19,7 +19,7 @@ from .settings import AUTO, VIDEO, VIDEO_FPS, Settings
 
 logger = logging.getLogger(__name__)
 
-MENU_GESTURE_DETENTS = 5  # turned while the button is held: about 90 degrees on a 20-detent knob
+MENU_GESTURE_DETENTS = 5  # turned while the button is held, then released: about 90 degrees on a 20-detent knob
 HOLD_TO_CLOSE_MENU = 1.0  # s
 MENU_TIMEOUT = 20.0  # s without input before the menu closes
 ANIMATION_INTERVAL = 1 / 30  # s between frames while something moves; the panel takes ~36 ms a full frame
@@ -27,7 +27,7 @@ TICK_INTERVAL = 0.1  # s between frames while a clock or spinner shows
 IDLE_INTERVAL = 0.5  # s between frames otherwise
 SLIDE_TIME = 0.18  # s the menu or a value wheel takes to follow a turn
 REVEAL_TIME = 0.22  # s the menu takes to open
-FOCUS_ZOOMS = (2, 4, 8)
+FOCUS_ZOOMS = (2, 4, 8, 16)
 POWER_OFF_LINES = ("Powering off", "Switch off once", "the LED stays off")
 
 
@@ -89,9 +89,9 @@ _MenuItem = Union[_Choice, _Action]
 class Ui:
     """Runs the screen and the knob until a QUIT event.
 
-    In the viewfinder, a press is reported to the capture service, which takes a photo or starts or
-    stops recording unless the side port has a plug in. Holding the button and turning the knob
-    opens the menu, and tells the service to discard whatever that press started.
+    In the viewfinder the button works the shutter: the capture service takes a photo on the press,
+    or starts or stops recording on the release, unless the side port has a plug in. Holding the
+    button, turning the knob and letting go opens the menu instead, discarding any photo that press took.
 
     Input redraws the screen at once. Settings show their new value as soon as they are chosen,
     before the capture service confirms it.
@@ -110,8 +110,9 @@ class Ui:
         self._zoom_index = 1
         self._power_off_chosen = False
         self._powering_off = False
-        self._press_time: Optional[float] = None  # when the button went down; None once released or used up
+        self._press_time: Optional[float] = None  # when the button went down; None once released
         self._press_turns = 0  # detents turned while the button is down
+        self._press_shutter = False  # the current press worked the shutter
         self._last_input = 0.0
         self._capture_time = float("-inf")  # when the newest file appeared
         self._needs_render = True
@@ -180,28 +181,37 @@ class Ui:
         if pressed:
             self._press_time = now
             self._press_turns = 0
-            if self._view is _View.VIEWFINDER:
-                self._capture.send(Command.BUTTON_PRESSED)
+            # Photos are taken on the press, as soon as possible. Recording waits for the release,
+            # so a press that goes on to open the menu never starts one.
+            self._press_shutter = self._view is _View.VIEWFINDER and self._settings().mode != VIDEO
+            if self._press_shutter:
+                self._capture.send(Command.SHUTTER_BUTTON)
             return
         press_time, self._press_time = self._press_time, None
-        if press_time is None or self._view is _View.VIEWFINDER:
-            return
-        if now - press_time >= HOLD_TO_CLOSE_MENU:
+        if press_time is None:
+            return  # its press was ignored, or outlived the menu it was made in
+        if self._view is _View.VIEWFINDER:
+            self._release_in_viewfinder(now)
+        elif now - press_time >= HOLD_TO_CLOSE_MENU:
             self._close_menu()
         else:
             self._select(now)
+
+    def _release_in_viewfinder(self, now: float) -> None:
+        if self._press_turns >= MENU_GESTURE_DETENTS:
+            if self._press_shutter:
+                self._capture.send(Command.UNDO_BUTTON)
+            self._open_menu(now)
+        elif self._press_turns == 0 and self._settings().mode == VIDEO:
+            # A shorter turn is a menu gesture given up on, not a shutter press.
+            self._capture.send(Command.SHUTTER_BUTTON)
 
     def _on_turn(self, detents: int) -> None:
         now = time.monotonic()
         self._last_input = now
         if self._view is _View.VIEWFINDER:
-            if self._press_time is None:
-                return
-            self._press_turns += abs(detents)
-            if self._press_turns >= MENU_GESTURE_DETENTS:
-                self._press_time = None  # used up: releasing it does nothing
-                self._capture.send(Command.UNDO_BUTTON)
-                self._open_menu(now)
+            if self._press_time is not None:
+                self._press_turns += abs(detents)  # the menu opens on the release
         elif self._view is _View.MENU:
             self._menu_scroll.set(self._menu_scroll.target + detents, now)
         elif self._view is _View.EDIT:
@@ -256,6 +266,7 @@ class Ui:
         if self._view is _View.FOCUS:
             self._capture.send(Command.ZOOM, 1)
         self._view = _View.VIEWFINDER
+        self._press_time = None  # a press held through a timeout must not work the shutter on release
 
     def _settings(self) -> Settings:
         """The settings to show: the latest chosen, or else the capture service's."""
@@ -339,7 +350,7 @@ class Ui:
             notice=status.notice if now < status.notice_until else "",
             last_capture=status.last_capture,
             since_capture=now - self._capture_time,
-            gesture=self._press_turns / MENU_GESTURE_DETENTS if self._press_time is not None else 0.0,
+            gesture=min(1.0, self._press_turns / MENU_GESTURE_DETENTS) if self._press_time is not None else 0.0,
         )
 
     def _menu_entries(self) -> Sequence[MenuEntry]:
