@@ -9,18 +9,21 @@ import sys
 from types import FrameType
 from typing import Optional
 
-from .controls import Knob
-from .display import Display
 from .events import Event, EventKind
-from .link import CaptureConnection
 from .logs import start_logging
-from .screen import RED, Screen
-from .ui import Ui
 
 logger = logging.getLogger(__name__)
 
 
 def main() -> None:
+    # Imported here: the photo worker process imports this module afresh, as multiprocessing's spawn
+    # does, and with these at the top it took 6 s rather than 2 s to start on the Pi Zero.
+    from .controls import Knob
+    from .display import Display
+    from .link import CaptureConnection
+    from .screen import RED, Screen
+    from .ui import Ui
+
     start_logging("ui")
     events: "queue.SimpleQueue[Event]" = queue.SimpleQueue()
 
