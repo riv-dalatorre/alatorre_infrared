@@ -64,6 +64,17 @@ class MediaStoreTest(unittest.TestCase):
 
         self.assertEqual(os.listdir(self.directory), [])
 
+    def test_logs_an_error_when_a_photo_to_discard_cannot_be_deleted(self) -> None:
+        store = MediaStore(self.directory)
+        path = store.new_path("jpg")
+        store.save(path, b"photo")
+        store.close()
+        os.chmod(self.directory, 0o500)  # as a card the kernel remounted read-only
+
+        with self.assertLogs("infrared_camera.storage", "ERROR"):
+            store.discard(path)
+        os.chmod(self.directory, 0o700)
+
     def test_leaves_no_file_when_a_saved_video_is_discarded(self) -> None:
         store = MediaStore(self.directory)
         path = store.new_path("mp4")

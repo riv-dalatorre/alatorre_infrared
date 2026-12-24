@@ -112,7 +112,10 @@ class MediaStore:
             wanted = job.path in self._pending
             self._pending.discard(job.path)
             if wanted and failure is None:
-                os.replace(temporary, job.path)
+                try:
+                    os.replace(temporary, job.path)
+                except OSError as error:
+                    failure = error
         failed = wanted and failure is not None
         if failed:
             logger.error("Could not write %s: %s", job.path, failure)
@@ -143,7 +146,10 @@ def _write(job: _Job, temporary: str) -> None:
 
 
 def _remove(path: str) -> None:
+    """Deletes path if it is there, logging rather than raising when it cannot, such as on a failing card."""
     try:
         os.remove(path)
     except FileNotFoundError:
         pass
+    except OSError as error:
+        logger.error("Could not delete %s: %s", path, error)

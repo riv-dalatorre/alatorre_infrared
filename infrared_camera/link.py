@@ -74,6 +74,9 @@ class UiConnection:
         os.chmod(SOCKET_PATH, 0o600)  # messages are pickles, so only this user may connect
         self._events = events
         self._changed = threading.Condition()
+        # Held while sending; closing waits for it, as a connection closed part way through a message
+        # leaves the sending thread writing to no file descriptor.
+        self._sending = threading.Lock()
         self._connection: Optional[Connection] = None
         self._status: Optional[CaptureStatus] = None
         self._status_sent = True
@@ -116,9 +119,12 @@ class UiConnection:
                     self._events.put(Event(EventKind.COMMAND, connection.recv()))
             except (EOFError, OSError):
                 logger.info("User interface disconnected")
+            except Exception:  # an unreadable message, such as from another version: dropped like a disconnection
+                logger.exception("Dropped the user interface's connection")
             with self._changed:
                 self._connection = None
-            connection.close()
+            with self._sending:
+                connection.close()
 
     def _send(self) -> None:
         while True:
@@ -129,13 +135,14 @@ class UiConnection:
                 status = None if self._status_sent else self._status
                 frame, self._frame = self._frame, None
                 self._status_sent = True
-            try:
-                if status is not None:
-                    connection.send((EventKind.STATUS, status))
-                if frame is not None:
-                    connection.send((EventKind.PREVIEW, frame))
-            except OSError:
-                pass  # the receiver notices the disconnection and waits for the next connection
+            with self._sending:
+                try:
+                    if status is not None:
+                        connection.send((EventKind.STATUS, status))
+                    if frame is not None:
+                        connection.send((EventKind.PREVIEW, frame))
+                except OSError:
+                    pass  # the receiver notices the disconnection and waits for the next connection
 
 
 class CaptureConnection:
@@ -146,6 +153,8 @@ class CaptureConnection:
 
     def __init__(self, events: "queue.SimpleQueue[Event]") -> None:
         self._events = events
+        # Guards _connection, and is held while sending, as one closed part way through a message
+        # leaves the sender writing to no file descriptor.
         self._lock = threading.Lock()
         self._connection: Optional[Connection] = None
         LoggedThread(target=self._run, name="capture-link", daemon=True).start()
@@ -153,13 +162,12 @@ class CaptureConnection:
     def send(self, command: Command, argument: Any = None) -> None:
         """Sends a command; it is dropped while the capture service is not connected."""
         with self._lock:
-            connection = self._connection
-        if connection is None:
-            return
-        try:
-            connection.send((command, argument))
-        except OSError:
-            pass  # the receiving thread notices the disconnection
+            if self._connection is None:
+                return
+            try:
+                self._connection.send((command, argument))
+            except OSError:
+                pass  # the receiving thread notices the disconnection
 
     def _run(self) -> None:
         while True:
@@ -176,7 +184,9 @@ class CaptureConnection:
                     self._events.put(Event(kind, value))
             except (EOFError, OSError):
                 pass
+            except Exception:  # an unreadable message, such as from another version: dropped like a disconnection
+                logger.exception("Dropped the capture service's connection")
             with self._lock:
                 self._connection = None
-            connection.close()
+                connection.close()
             self._events.put(Event(EventKind.DISCONNECTED))
