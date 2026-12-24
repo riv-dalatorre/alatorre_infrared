@@ -178,6 +178,7 @@ class Ui:
     def _on_status(self, status: CaptureStatus) -> None:
         if self._status is None:
             logger.info("Capture service connected")
+            self._capture.send(Command.START_PREVIEW)  # a user interface that stopped in playback left it stopped
         elif status.last_capture and status.last_capture != self._status.last_capture:
             self._capture_time = time.monotonic()
             if self._view is _View.PLAYBACK:
@@ -258,6 +259,7 @@ class Ui:
             self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
             self._view = _View.FOCUS
         elif item is _PLAYBACK:
+            self._capture.send(Command.STOP_PREVIEW)  # frees the CPU for decoding video
             self._playback.open()
             self._view = _View.PLAYBACK
         elif item is _EXIT:
@@ -286,6 +288,7 @@ class Ui:
             self._capture.send(Command.ZOOM, 1)
         elif self._view is _View.PLAYBACK:
             self._playback.close()
+            self._capture.send(Command.START_PREVIEW)
         self._view = _View.VIEWFINDER
         self._press_time = None  # a press held through a timeout must not work the shutter on release
 

@@ -38,6 +38,8 @@ class Command(enum.Enum):
     UNDO_BUTTON = enum.auto()  # that press went on to open the menu, so any file it started is unwanted
     APPLY_SETTINGS = enum.auto()  # argument: the Settings to switch to
     ZOOM = enum.auto()  # argument: magnification of the preview
+    STOP_PREVIEW = enum.auto()  # the screen shows no preview for a while, so stop spending CPU time on it
+    START_PREVIEW = enum.auto()
     POWER_OFF = enum.auto()
 
 

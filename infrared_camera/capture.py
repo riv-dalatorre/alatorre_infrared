@@ -94,6 +94,10 @@ class CaptureService:
             self._apply_settings(argument)
         elif command is Command.ZOOM:
             self._camera.set_zoom(argument)
+        elif command is Command.STOP_PREVIEW:
+            self._camera.stop_preview()
+        elif command is Command.START_PREVIEW:
+            self._camera.start_preview()
         elif command is Command.POWER_OFF:
             # systemd then stops this service, which finishes any recording and queued writes.
             subprocess.run(["sudo", "systemctl", "poweroff"], check=False)

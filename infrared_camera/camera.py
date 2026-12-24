@@ -59,6 +59,7 @@ class Camera:
         self._on_preview = on_preview
         self._settings = settings
         self._zoom = 1.0
+        self._preview_on = True  # streaming preview frames; stop_preview and start_preview change it
         self._open()
         self._apply_exposure()
 
@@ -124,6 +125,17 @@ class Camera:
         self._picamera.zoom = (margin, margin, size, size)
         self._zoom = factor
 
+    def stop_preview(self) -> None:
+        """Stops the preview frames, and the CPU time they take, until start_preview."""
+        self._stop_preview()
+        self._preview_on = False
+
+    def start_preview(self) -> None:
+        """Streams preview frames again after stop_preview."""
+        if not self._preview_on:
+            self._preview_on = True
+            self._start_preview()
+
     def close(self) -> None:
         """Closes the camera, stopping any recording."""
         self._picamera.close()
@@ -141,6 +153,8 @@ class Camera:
         self._start_preview()
 
     def _start_preview(self) -> None:
+        if not self._preview_on:
+            return
         resolution = VIEWFINDER_RESOLUTION if self._settings.mode == PHOTO else VIDEO_RESOLUTION
         size = _fit(resolution, self._preview_box)
         self._picamera.start_recording(
@@ -149,6 +163,10 @@ class Camera:
             resize=size,
             splitter_port=_PREVIEW_PORT,
         )
+
+    def _stop_preview(self) -> None:
+        if self._preview_on:
+            self._picamera.stop_recording(splitter_port=_PREVIEW_PORT)
 
     def _apply_exposure(self) -> None:
         shutter_us = self._settings.shutter_us
@@ -178,7 +196,7 @@ class Camera:
             return
         # Only long manual exposures open the range: under automatic exposure an open range lets the
         # camera choose multi-second frames in the dark, and the viewfinder slows to a crawl.
-        self._picamera.stop_recording(splitter_port=_PREVIEW_PORT)
+        self._stop_preview()
         if allow:
             self._picamera.framerate_range = (_SLOWEST_FPS, VIEWFINDER_FPS)
         else:
