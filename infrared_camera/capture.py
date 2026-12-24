@@ -1,0 +1,205 @@
+"""The capture service's logic: triggers, recordings and settings."""
+from __future__ import annotations
+
+import logging
+import os
+import queue
+import subprocess
+import time
+from typing import Optional
+
+from .camera import Camera, CameraError
+from .events import Event, EventKind
+from .link import CaptureStatus, Command, UiConnection
+from .settings import PHOTO, SettingsFile
+from .storage import MediaStore, stream_path
+
+logger = logging.getLogger(__name__)
+
+STATUS_INTERVAL = 1.0  # s between status updates when nothing changes, for the free space
+NOTICE_TIME = 3.0  # s an error stays on screen
+LONG_EXPOSURE_US = 1000000  # photos with exposures from this long show a notice while the camera is busy
+_EXTENSIONS = {"jpeg": "jpg", "png": "png"}
+
+
+class CaptureService:
+    """Takes photos and records video when asked, applies settings, and reports its status.
+
+    The side port's trigger works whenever a plug is in: each closing takes a photo, holding it
+    closed keeps taking photos, and in video mode each closing starts or stops recording. The
+    knob's button does the same when the side port is empty; the user interface reports it.
+    """
+
+    def __init__(self, camera: Camera, store: MediaStore, settings_file: SettingsFile, ui: UiConnection) -> None:
+        self._camera = camera
+        self._store = store
+        self._settings_file = settings_file
+        self._ui = ui
+        self._port_connected = False
+        self._port_trigger_closed = False
+        self._button_capture: Optional[str] = None  # file started by the latest button press
+        self._recording_path: Optional[str] = None
+        self._recording_since: Optional[float] = None
+        self._last_capture = ""
+        self._notice = ""
+        self._notice_until = 0.0
+        self._sent_status: Optional[CaptureStatus] = None
+        self._sent_time = 0.0
+        self._running = True
+
+    def run(self, events: "queue.SimpleQueue[Event]") -> None:
+        """Handles events until a QUIT event, then stops any recording."""
+        while self._running:
+            self._handle_events(events)
+            if self._port_shooting():
+                self._capture_photo()
+            self._publish_status()
+        if self._recording_path is not None:
+            self._stop_recording()
+
+    def _handle_events(self, events: "queue.SimpleQueue[Event]") -> None:
+        """Waits for an event unless a photo is due, then handles every pending one."""
+        timeout = 0 if self._port_shooting() else STATUS_INTERVAL
+        try:
+            event = events.get(timeout=timeout)
+        except queue.Empty:
+            return
+        while True:
+            self._handle(event)
+            try:
+                event = events.get_nowait()
+            except queue.Empty:
+                return
+
+    def _handle(self, event: Event) -> None:
+        if event.kind is EventKind.PORT_TRIGGER:
+            self._port_trigger_closed = event.value
+            if event.value and self._port_connected:
+                self._trigger()
+        elif event.kind is EventKind.PORT_CONNECTED:
+            self._port_connected = event.value
+            logger.info("Side port %s", "connected" if event.value else "empty")
+        elif event.kind is EventKind.COMMAND:
+            self._run_command(*event.value)
+        elif event.kind is EventKind.QUIT:
+            self._running = False
+
+    def _run_command(self, command: Command, argument: object) -> None:
+        if command is Command.BUTTON_PRESSED:
+            self._button_capture = None if self._port_connected else self._trigger()
+        elif command is Command.UNDO_BUTTON:
+            self._discard_button_capture()
+        elif command is Command.STEP_SETTING:
+            self._step_setting(*argument)
+        elif command is Command.ZOOM:
+            self._camera.set_zoom(argument)
+        elif command is Command.POWER_OFF:
+            # systemd then stops this service, which finishes any recording and queued writes.
+            subprocess.run(["sudo", "systemctl", "poweroff"], check=False)
+
+    def _port_shooting(self) -> bool:
+        """Whether the side port's trigger is held for repeated photos."""
+        return self._port_connected and self._port_trigger_closed and self._camera.settings.mode == PHOTO
+
+    def _trigger(self) -> Optional[str]:
+        """Takes a photo, or starts or stops recording; returns the path of a file it started."""
+        if self._camera.settings.mode == PHOTO:
+            return self._capture_photo()
+        if self._recording_path is None:
+            return self._start_recording()
+        self._stop_recording()
+        return None
+
+    def _capture_photo(self) -> Optional[str]:
+        settings = self._camera.settings
+        if settings.shutter_us >= LONG_EXPOSURE_US:
+            self._show_notice("Exposing", settings.shutter_us / 1000000)
+            self._publish_status()
+        try:
+            data = self._camera.capture_photo()
+        except CameraError as error:
+            logger.error("Photo failed: %s", error)
+            self._show_notice("Photo err", NOTICE_TIME)
+            return None
+        self._notice_until = 0.0
+        path = self._store.new_path(_EXTENSIONS[settings.image_format])
+        self._store.save(path, data)
+        self._last_capture = _name(path)
+        return path
+
+    def _start_recording(self) -> Optional[str]:
+        path = self._store.new_path("mp4")
+        try:
+            self._camera.start_recording(stream_path(path))
+        except CameraError as error:
+            logger.error("Recording failed to start: %s", error)
+            self._show_notice("Video err", NOTICE_TIME)
+            return None
+        self._recording_path = path
+        self._recording_since = time.monotonic()
+        self._last_capture = _name(path)
+        logger.info("Recording %s", path)
+        return path
+
+    def _stop_recording(self) -> None:
+        path, self._recording_path = self._recording_path, None
+        self._recording_since = None
+        if self._camera.stop_recording():
+            self._store.save_video(path)
+            logger.info("Recorded %s", path)
+            return
+        self._store.discard(stream_path(path))
+        self._forget(path)
+        logger.info("Dropped %s: stopped before its first frame", path)
+
+    def _discard_button_capture(self) -> None:
+        path, self._button_capture = self._button_capture, None
+        if path is None:
+            return
+        if path == self._recording_path:
+            self._stop_recording()
+        self._store.discard(path)
+        self._forget(path)
+        logger.info("Discarded %s: the button press that started it opened the menu", path)
+
+    def _forget(self, path: str) -> None:
+        """Stops showing path as the last capture."""
+        if self._last_capture == _name(path):
+            self._last_capture = ""
+
+    def _step_setting(self, name: str, steps: int) -> None:
+        settings = self._camera.settings
+        stepped = settings.stepped(name, steps)
+        if stepped == settings:
+            return
+        if stepped.mode != settings.mode and self._recording_path is not None:
+            self._stop_recording()
+        self._camera.apply(stepped)
+        self._settings_file.save(stepped)
+
+    def _show_notice(self, text: str, duration: float) -> None:
+        self._notice = text
+        self._notice_until = time.monotonic() + duration
+
+    def _publish_status(self) -> None:
+        """Sends the status when it changed, or every STATUS_INTERVAL for the free space."""
+        status = CaptureStatus(
+            settings=self._camera.settings,
+            port_connected=self._port_connected,
+            recording_since=self._recording_since,
+            last_capture=self._last_capture,
+            notice=self._notice,
+            notice_until=self._notice_until,
+            free_bytes=self._store.free_bytes(),
+            write_failed=self._store.write_failed,
+        )
+        now = time.monotonic()
+        if status == self._sent_status and now - self._sent_time < STATUS_INTERVAL:
+            return
+        self._ui.send_status(status)
+        self._sent_status = status
+        self._sent_time = now
+
+
+def _name(path: str) -> str:
+    return os.path.splitext(os.path.basename(path))[0]
