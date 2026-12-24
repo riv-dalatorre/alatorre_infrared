@@ -224,6 +224,37 @@ def _down(pen: _Pen) -> None:
     pen.line([(5, 8), (12, 15), (19, 8)], 2.4)
 
 
+def _play(pen: _Pen) -> None:
+    pen.polygon([(7, 4), (20.5, 12), (7, 20)])
+
+
+def _pause(pen: _Pen) -> None:
+    pen.rectangle((5.5, 4, 10.5, 20), radius=1)
+    pen.rectangle((13.5, 4, 18.5, 20), radius=1)
+
+
+def _turn(pen: _Pen) -> None:
+    """Turning the knob: most of a circle, with an arrowhead going clockwise."""
+    centre, radius, end = 12.0, 8.0, math.radians(40)
+    pen.arc((centre - radius, centre - radius, centre + radius, centre + radius), -230, 40, 2.6)
+    tip_x, tip_y = centre + radius * math.cos(end), centre + radius * math.sin(end)
+    along_x, along_y = -math.sin(end), math.cos(end)  # clockwise on screen, where y points down
+    out_x, out_y = math.cos(end), math.sin(end)
+    pen.polygon([(tip_x + 4.5 * along_x, tip_y + 4.5 * along_y),
+                 (tip_x + 4.5 * out_x, tip_y + 4.5 * out_y),
+                 (tip_x - 4.5 * out_x, tip_y - 4.5 * out_y)])
+
+
+def _press(pen: _Pen) -> None:
+    pen.circle((12, 12), 6.5)
+
+
+def _hold(pen: _Pen) -> None:
+    """A press kept down: the press's dot inside a ring like the hold bar's."""
+    pen.circle((12, 12), 4.5)
+    pen.ring((12, 12), 10.5, 2.2)
+
+
 _DRAWINGS: Dict[str, Callable[[_Pen], None]] = {
     "camera": _camera,
     "video": _video,
@@ -241,4 +272,9 @@ _DRAWINGS: Dict[str, Callable[[_Pen], None]] = {
     "record": _record,
     "up": _up,
     "down": _down,
+    "play": _play,
+    "pause": _pause,
+    "turn": _turn,
+    "press": _press,
+    "hold": _hold,
 }

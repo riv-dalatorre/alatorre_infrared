@@ -21,6 +21,9 @@ VIEWFINDER_FPS = 10
 VIDEO_RESOLUTION = picamera.PiResolution(1920, 1080)
 _SLOWEST_FPS = Fraction(1000000, max(Settings().choices("shutter_us")))
 _ZOOM_SETTLE = 0.3  # s; a new zoom reaches the sensor a few frames after it is set
+# (width, height, quality) of the EXIF thumbnail in JPEGs; bigger than the screen's photo box, so
+# playback shows photos sharp without decoding them, which takes over a second.
+_THUMBNAIL = (128, 96, 85)
 _RECORDING_PORT = 1
 _PREVIEW_PORT = 2
 # Firmware parameters newer than picamera 1.13, numbered as in userland's mmal_parameters_camera.h.
@@ -88,6 +91,7 @@ class Camera:
                 stream,
                 format=self._settings.image_format,
                 use_video_port=self._settings.photo_size == PHOTO_3MP,
+                thumbnail=_THUMBNAIL,
             )
         except picamera.PiCameraError as error:
             raise CameraError(str(error)) from error

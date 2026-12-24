@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from infrared_camera.storage import MediaStore, stream_path
+from infrared_camera.storage import MediaStore, media_files, stream_path
 
 
 class MediaStoreTest(unittest.TestCase):
@@ -107,6 +107,25 @@ class MediaStoreTest(unittest.TestCase):
             (os.listdir(self.directory), store.write_failed),
             ([os.path.basename(stream_path(path))], True),
         )
+
+
+class MediaFilesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._sandbox = tempfile.TemporaryDirectory()
+        self.directory = self._sandbox.name
+
+    def tearDown(self) -> None:
+        self._sandbox.cleanup()
+
+    def test_lists_finished_photos_and_videos_by_number_when_listing_media(self) -> None:
+        finished = ["AIR0009.jpg", "AIR0010.mp4", "AIR0100.png", "AIR0101.JPG"]
+        unfinished = ["AIR0102.h264", "AIR0103.jpg.part", "AIR0104.mp4.part", "notes.txt"]
+        for name in finished + unfinished:
+            open(os.path.join(self.directory, name), "w").close()
+
+        listed = media_files(self.directory)
+
+        self.assertEqual(listed, [os.path.join(self.directory, name) for name in finished])
 
 
 if __name__ == "__main__":

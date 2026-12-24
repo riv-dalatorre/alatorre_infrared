@@ -35,6 +35,17 @@ To update: `git pull && ./setup.sh`.
 | In the menu: press | Edit the item; press again to finish |
 | In the menu: hold 1 s and release | Close the menu |
 
+**Playback** (in the menu) shows the photos and videos in `~/DCIM`, newest first. The panel beside
+them says what turning, pressing and holding do.
+
+| In playback | Turn | Press | Hold 1 s and release |
+| --- | --- | --- | --- |
+| Browsing | Older / newer | Open the photo, or play the video | Back to the viewfinder |
+| A photo | Magnify about the centre, 1x to 32x | Back to browsing | Back to browsing |
+| A video | Pause and step frame by frame | Play / pause | Back to browsing |
+
+Videos don't play while recording, and a photo or recording from the side port closes playback.
+
 With a switch plugged into the side port, the switch is the trigger and the knob's press is not:
 each closing takes a photo, holding it closed keeps taking photos, and in video mode each closing
 starts or stops recording.

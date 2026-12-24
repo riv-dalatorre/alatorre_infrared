@@ -16,11 +16,10 @@ from .controls import SidePort
 from .events import Event, EventKind
 from .link import PREVIEW_BOX, UiConnection
 from .settings import SettingsFile
-from .storage import MediaStore
+from .storage import MEDIA_DIR, MediaStore
 
 logger = logging.getLogger(__name__)
 
-MEDIA_DIR = os.path.expanduser("~/DCIM")
 SETTINGS_PATH = os.path.expanduser("~/.config/infrared-camera/settings.json")
 
 

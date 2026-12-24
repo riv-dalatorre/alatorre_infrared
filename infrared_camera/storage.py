@@ -7,13 +7,25 @@ import queue
 import re
 import subprocess
 import threading
-from typing import NamedTuple, Optional, Set
+from typing import List, NamedTuple, Optional, Set
 
 from .settings import VIDEO_FPS
 
 logger = logging.getLogger(__name__)
 
+MEDIA_DIR = os.path.expanduser("~/DCIM")
 _NUMBERED_FILE = re.compile(r"^AIR(\d+)\.\w+$")
+_FINISHED_EXTENSIONS = (".jpg", ".png", ".mp4")  # a video's .h264 is only there until muxed, or if muxing failed
+
+
+def media_files(directory: str) -> List[str]:
+    """Returns the paths of the finished photos and videos in directory, oldest (lowest number) first."""
+    numbered = []
+    for name in os.listdir(directory):
+        match = _NUMBERED_FILE.match(name)
+        if match and os.path.splitext(name)[1].lower() in _FINISHED_EXTENSIONS:
+            numbered.append((int(match.group(1)), name))
+    return [os.path.join(directory, name) for _, name in sorted(numbered)]
 
 
 def stream_path(path: str) -> str:

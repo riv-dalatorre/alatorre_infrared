@@ -1,4 +1,4 @@
-"""What the screen shows: viewfinder, menu, setting editor, focus aid and messages."""
+"""What the screen shows: viewfinder, menu, setting editor, focus aid, playback and messages."""
 from __future__ import annotations
 
 import dataclasses
@@ -37,6 +37,8 @@ _PANEL_TEXT_LEFT = _PANEL_LEFT + 3
 _PANEL_TEXT_RIGHT = _WIDTH - 3
 _CAROUSEL_SPACING = 40  # px between menu icons
 _HISTOGRAM_BINS = 15
+_SLIDE_GAP = 8  # px between photos sliding through the playback box
+_VALUE_ICON = 11  # px
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -80,6 +82,32 @@ class EditorView:
     preview: bool  # True shows the preview and its histogram beside a narrow wheel
     frame: Optional[numpy.ndarray]
     hold: float  # progress of a hold on the button towards closing the menu, 0 to 1
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class PlaybackSlide:
+    """A photo or video in the playback box."""
+
+    offset: float  # where it sits, in slides from the box: -1 is a whole slide to the left
+    image: Optional[Image.Image]  # fitted within PREVIEW_BOX; None while there is none to show
+    video: bool
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class PlaybackView:
+    """Photos and videos in the box; beside them what is shown and what the knob does."""
+
+    slides: Sequence[PlaybackSlide]
+    title: str  # the file's name, or what the view is when there is none
+    detail: str  # a line under the title
+    value: str  # large text such as a magnification or a time; "" for none
+    value_icon: str  # an icons.icon name drawn before value; "" for none
+    progress: Optional[float]  # 0 to 1 along a bar under value; None for no bar
+    notice: str  # in red in place of value, such as an error; "" for none
+    hints: Sequence[Tuple[str, str]]  # (icon, label) for what turning, pressing and holding do
+    loading: bool  # a sharper image or the frame due is on its way
+    spinner_step: int
+    hold: float
 
 
 class Screen:
@@ -181,6 +209,36 @@ class Screen:
             colour = ACCENT if index == zoom_index else DIM
             self._paste_mask(image, icons.disc(5), (dots_left + index * 8, 64), colour)
         _draw_hold(image, hold)
+        self._display.show(image)
+
+    def show_playback(self, view: PlaybackView) -> None:
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        box = Image.new("RGB", PREVIEW_BOX)
+        for slide in view.slides:
+            self._draw_slide(box, slide)
+        image.paste(box, (0, 0))
+        if view.loading:
+            corner = (PREVIEW_BOX[0] - 14, PREVIEW_BOX[1] - 14)
+            self._paste_mask(image, icons.rounded_rectangle(12, 12, 6, line=2), corner, DIM)
+            self._paste_mask(image, icons.spinner(12, view.spinner_step), corner, ACCENT)
+        image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
+        image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
+        self._draw_text(image, view.title, "body", (_PANEL_CENTRE, 2), WHITE, "centre")
+        self._draw_text(image, view.detail, "small", (_PANEL_CENTRE, 14), GREY, "centre")
+        if view.notice:
+            font = "body" if self._text(view.notice, "body").size[0] <= _PANEL_TEXT_RIGHT - _PANEL_TEXT_LEFT else "tiny"
+            self._draw_text(image, view.notice, font, (_PANEL_CENTRE, 28), RED, "centre")
+        else:
+            self._draw_value(image, view.value, view.value_icon, 26)
+        if view.progress is not None:
+            image.paste(DIM, (_PANEL_TEXT_LEFT, 42, _PANEL_TEXT_RIGHT, 44))
+            filled = _PANEL_TEXT_LEFT + round((_PANEL_TEXT_RIGHT - _PANEL_TEXT_LEFT) * view.progress)
+            image.paste(ACCENT, (_PANEL_TEXT_LEFT, 42, filled, 44))
+        for row, (hint_icon, label) in enumerate(view.hints):
+            top = 48 + 10 * row
+            self._paste_mask(image, icons.icon(hint_icon, 9), (_PANEL_TEXT_LEFT, top), ACCENT)
+            self._draw_text(image, label, "tiny", (_PANEL_TEXT_LEFT + 12, top), GREY)
+        _draw_hold(image, view.hold)
         self._display.show(image)
 
     def show_message(self, lines: Sequence[str], colour: Colour = WHITE, icon: str = "",
@@ -338,6 +396,34 @@ class Screen:
         left = (_WIDTH - (count * 7 - 3)) // 2
         for index in range(count):
             self._paste_mask(image, icons.disc(4), (left + index * 7, 73), colour if index == selected else DIM)
+
+    def _draw_slide(self, box: Image.Image, slide: PlaybackSlide) -> None:
+        """Draws slide's image centred in the playback box, or an icon of what it is while there is none."""
+        box_width, box_height = PREVIEW_BOX
+        shift = round(slide.offset * (box_width + _SLIDE_GAP))
+        if slide.image is None:
+            self._paste_icon(box, "video" if slide.video else "camera", 22, (shift + box_width // 2, box_height // 2), DIM)
+            return
+        width, height = slide.image.size
+        box.paste(slide.image, (shift + (box_width - width) // 2, (box_height - height) // 2))
+        if slide.video:
+            self._paste_mask(box, icons.icon("video", 9), (shift + 3, 1), GREY)  # in the bar above the wide frame
+
+    def _draw_value(self, image: Image.Image, text: str, icon_name: str, top: int) -> None:
+        """Draws an icon and large text side by side, centred in the panel; smaller text if it would not fit,
+        and with no text a bigger icon alone."""
+        if not text:
+            if icon_name:
+                self._paste_icon(image, icon_name, 2 * _VALUE_ICON, (_PANEL_CENTRE, top + 8), GREY)
+            return
+        icon_width = _VALUE_ICON + 3 if icon_name else 0
+        font = "value"
+        if icon_width + self._text(text, font).size[0] > _PANEL_TEXT_RIGHT - _PANEL_TEXT_LEFT:
+            font = "label"
+        left = _PANEL_CENTRE - (icon_width + self._text(text, font).size[0]) // 2
+        if icon_name:
+            self._paste_mask(image, icons.icon(icon_name, _VALUE_ICON), (left, top + 3), ACCENT)
+        self._draw_text(image, text, font, (left + icon_width, top + (0 if font == "value" else 2)), WHITE)
 
     def _paste_frame(self, image: Image.Image, frame: Optional[numpy.ndarray]) -> Tuple[int, int, int, int]:
         """Pastes frame centred in PREVIEW_BOX and returns the box it covers; all of it when there is none."""

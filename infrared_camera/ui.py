@@ -14,8 +14,10 @@ from . import icons
 from .animation import Tween
 from .events import Event, EventKind
 from .link import CaptureConnection, CaptureStatus, Command
+from .playback import Playback
 from .screen import ACCENT, RED, TOAST_TIME, EditorView, MenuEntry, Screen, ViewfinderView
 from .settings import AUTO, VIDEO, VIDEO_FPS, Settings
+from .storage import MEDIA_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,7 @@ class _View(enum.Enum):
     MENU = enum.auto()  # turning moves between items
     EDIT = enum.auto()  # turning changes the selected item
     FOCUS = enum.auto()  # magnified preview; turning changes the magnification
+    PLAYBACK = enum.auto()  # photos and videos taken
 
 
 @dataclasses.dataclass(frozen=True)
@@ -80,6 +83,7 @@ _SIZE = _Choice("Photo size", "size", "photo_size", str)
 _FORMAT = _Choice("Format", "format", "image_format", _FORMAT_LABELS.__getitem__)
 _IR_BALANCE = _Choice("IR balance", "balance", "ir_balance", _ir_balance_label)
 _FOCUS = _Action("Focus", "focus")
+_PLAYBACK = _Action("Playback", "play")
 _POWER_OFF = _Action("Power off", "power")
 _EXIT = _Action("Exit", "exit")
 _EXPOSURE_ITEMS = (_ISO, _SHUTTER)  # edited beside the preview, to see their effect
@@ -92,6 +96,7 @@ class Ui:
     In the viewfinder the button works the shutter: the capture service takes a photo on the press,
     or starts or stops recording on the release, unless the side port has a plug in. Holding the
     button, turning the knob and letting go opens the menu instead, discarding any photo that press took.
+    Playback, from the menu, browses the photos and videos taken; holding goes back a step.
 
     Input redraws the screen at once. Settings show their new value as soon as they are chosen,
     before the capture service confirms it.
@@ -108,6 +113,7 @@ class Ui:
         self._menu_reveal = Tween(0, REVEAL_TIME)
         self._wheel = Tween(0, SLIDE_TIME)  # target: the index of the edited item's value
         self._zoom_index = 1
+        self._playback = Playback(MEDIA_DIR)
         self._power_off_chosen = False
         self._powering_off = False
         self._press_time: Optional[float] = None  # when the button went down; None once released
@@ -120,11 +126,14 @@ class Ui:
         self._running = True
 
     def run(self, events: "queue.SimpleQueue[Event]") -> None:
-        while self._running:
-            self._handle_events(events)
-            if self._view is not _View.VIEWFINDER and time.monotonic() - self._last_input > MENU_TIMEOUT:
-                self._close_menu()
-            self._render_when_due()
+        try:
+            while self._running:
+                self._handle_events(events)
+                if self._timed_out(time.monotonic()):
+                    self._close_menu()
+                self._render_when_due()
+        finally:
+            self._playback.shutdown()
         if not self._powering_off:
             self._screen.show_message(["Camera stopped"], icon="power")
 
@@ -171,6 +180,8 @@ class Ui:
             logger.info("Capture service connected")
         elif status.last_capture and status.last_capture != self._status.last_capture:
             self._capture_time = time.monotonic()
+            if self._view is _View.PLAYBACK:
+                self._close_menu()  # the side port took a photo or started recording: show it happening
         self._status = status
         if status.settings == self._requested:
             self._requested = None
@@ -192,10 +203,10 @@ class Ui:
             return  # its press was ignored, or outlived the menu it was made in
         if self._view is _View.VIEWFINDER:
             self._release_in_viewfinder(now)
-        elif now - press_time >= HOLD_TO_CLOSE_MENU:
-            self._close_menu()
-        else:
+        elif now - press_time < HOLD_TO_CLOSE_MENU:
             self._select(now)
+        elif self._view is not _View.PLAYBACK or not self._playback.back():
+            self._close_menu()
 
     def _release_in_viewfinder(self, now: float) -> None:
         if self._press_turns >= MENU_GESTURE_DETENTS:
@@ -216,6 +227,8 @@ class Ui:
             self._menu_scroll.set(self._menu_scroll.target + detents, now)
         elif self._view is _View.EDIT:
             self._edit(detents)
+        elif self._view is _View.PLAYBACK:
+            self._playback.turn(detents, now)
         else:
             self._zoom_index = max(0, min(len(FOCUS_ZOOMS) - 1, self._zoom_index + detents))
             self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
@@ -229,7 +242,10 @@ class Ui:
     def _select(self, now: float) -> None:
         """Acts on a short press in the menu."""
         item = self._selected_item()
-        if self._view is _View.FOCUS:
+        if self._view is _View.PLAYBACK:
+            if not self._playback.press(now, recording=self._status.recording_since is not None):
+                self._close_menu()
+        elif self._view is _View.FOCUS:
             self._capture.send(Command.ZOOM, 1)
             self._view = _View.MENU
         elif self._view is _View.EDIT:
@@ -241,6 +257,9 @@ class Ui:
         elif item is _FOCUS:
             self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
             self._view = _View.FOCUS
+        elif item is _PLAYBACK:
+            self._playback.open()
+            self._view = _View.PLAYBACK
         elif item is _EXIT:
             self._close_menu()
         else:
@@ -265,6 +284,8 @@ class Ui:
     def _close_menu(self) -> None:
         if self._view is _View.FOCUS:
             self._capture.send(Command.ZOOM, 1)
+        elif self._view is _View.PLAYBACK:
+            self._playback.close()
         self._view = _View.VIEWFINDER
         self._press_time = None  # a press held through a timeout must not work the shutter on release
 
@@ -276,7 +297,7 @@ class Ui:
         items: List[_MenuItem] = [_ISO, _SHUTTER, _MODE]
         if self._settings().mode != VIDEO:
             items += [_SIZE, _FORMAT]
-        return items + [_IR_BALANCE, _FOCUS, _POWER_OFF, _EXIT]
+        return items + [_IR_BALANCE, _FOCUS, _PLAYBACK, _POWER_OFF, _EXIT]
 
     def _selected_index(self) -> int:
         return round(self._menu_scroll.target) % len(self._menu_items())
@@ -299,15 +320,27 @@ class Ui:
 
     def _frame_interval(self, now: float) -> float:
         """How soon the screen next changes when nothing happens."""
+        playback = self._view is _View.PLAYBACK
         moving = (self._menu_scroll.moving(now) or self._menu_reveal.moving(now) or self._wheel.moving(now)
-                  or now - self._capture_time < TOAST_TIME)
+                  or now - self._capture_time < TOAST_TIME or (playback and self._playback.moving(now)))
         holding = self._press_time is not None and self._view is not _View.VIEWFINDER
         if moving or holding:
             return ANIMATION_INTERVAL
         status = self._status
-        if status is None or status.recording_since is not None or status.exposing_since is not None:
+        if (status is None or status.recording_since is not None or status.exposing_since is not None
+                or (playback and self._playback.loading())):
             return TICK_INTERVAL
         return IDLE_INTERVAL
+
+    def _timed_out(self, now: float) -> bool:
+        """Whether the menu has gone unused long enough to close, so the knob works the shutter again."""
+        if self._view is _View.VIEWFINDER:
+            return False
+        if self._view is _View.PLAYBACK:
+            if self._playback.playing:
+                return False
+            return now - max(self._last_input, self._playback.finished_at) > MENU_TIMEOUT
+        return now - self._last_input > MENU_TIMEOUT
 
     def _render_when_due(self) -> None:
         now = time.monotonic()
@@ -324,6 +357,9 @@ class Ui:
             self._screen.show_menu(entries, self._menu_scroll.value(now), self._menu_reveal.value(now), self._hold(now))
         elif self._view is _View.EDIT:
             self._screen.show_editor(self._editor_view(now))
+        elif self._view is _View.PLAYBACK:
+            view = self._playback.view(now, recording=self._status.recording_since is not None)
+            self._screen.show_playback(dataclasses.replace(view, hold=self._hold(now), spinner_step=_spinner_step(now)))
         else:
             zoom = FOCUS_ZOOMS[self._zoom_index]
             self._screen.show_focus(self._frame, "%dx" % zoom, self._zoom_index, len(FOCUS_ZOOMS), self._hold(now))
