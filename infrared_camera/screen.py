@@ -82,7 +82,7 @@ class EditorView:
     accent: Colour
     preview: bool  # True shows the preview and its histogram beside a narrow wheel
     frame: Optional[numpy.ndarray]
-    hold: float  # progress of a hold on the button towards closing the menu, 0 to 1
+    hold: float  # progress of a hold on the button towards going back, 0 to 1
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -496,7 +496,7 @@ def _draw_gesture(image: Image.Image, progress: float, colour: Colour) -> None:
 
 
 def _draw_hold(image: Image.Image, hold: float) -> None:
-    """Draws a bar filling along the foot of the screen while a hold on the button closes the menu."""
+    """Draws a bar filling along the foot of the screen while a hold on the button goes back."""
     if hold > 0:
         image.paste(ACCENT, (0, _HEIGHT - 2, round(_WIDTH * min(1.0, hold)), _HEIGHT))
 

@@ -1,0 +1,147 @@
+import importlib.util
+import queue
+import threading
+import time
+import unittest
+from typing import Any, List, Sequence, Tuple
+from unittest import mock
+
+from infrared_camera.events import Event, EventKind
+from infrared_camera.link import CaptureStatus, Command
+from infrared_camera.settings import Settings
+
+if importlib.util.find_spec("RPi") is None:
+    raise unittest.SkipTest("needs RPi.GPIO, which only the Pi has")
+from infrared_camera import ui  # noqa: E402  (imports RPi.GPIO)
+from infrared_camera.ui import GESTURE_DETENTS, Ui  # noqa: E402
+
+STATUS = CaptureStatus(
+    settings=Settings(), port_connected=False, recording_since=None, exposing_since=None, last_capture="",
+    notice="", notice_until=0.0, free_bytes=10 ** 9, write_failed=False, power_off_failures=0,
+)
+HOLD = 0.1  # s, patched in as ui.HOLD_TO_GO_BACK
+SETTLE = 0.3  # s past a hold or timeout before the user interface is checked
+# Turns from the main menu's first item, Focus, to Settings; and from the settings' first item, Mode, to two of its items.
+TO_SETTINGS = 2
+TO_CONTRAST = 3
+TO_DELETE_ALL = -2  # back past Back, the last item
+
+
+def press() -> List[Event]:
+    return [Event(EventKind.BUTTON, True), Event(EventKind.BUTTON, False)]
+
+
+def turn(detents: int) -> Event:
+    return Event(EventKind.TURN, detents)
+
+
+def open_menu() -> List[Event]:
+    """The hold, turn and release that opens the main menu from the viewfinder."""
+    return [Event(EventKind.BUTTON, True), turn(GESTURE_DETENTS), Event(EventKind.BUTTON, False)]
+
+
+def queued(events: Sequence[Event]) -> "queue.SimpleQueue[Event]":
+    result: "queue.SimpleQueue[Event]" = queue.SimpleQueue()
+    for event in events:
+        result.put(event)
+    return result
+
+
+class FakeScreen:
+    """Stands in for the screen, keeping what it last showed other than a message: the kind of view
+    and, for a menu or editor, the item at its centre."""
+
+    def __init__(self) -> None:
+        self.showing: Tuple[str, ...] = ()
+
+    def show_viewfinder(self, view: Any) -> None:
+        self.showing = ("viewfinder",)
+
+    def show_menu(self, entries: Sequence[Any], position: float, reveal: float, hold: float) -> None:
+        self.showing = ("menu", entries[round(position) % len(entries)].title)
+
+    def show_editor(self, view: Any) -> None:
+        self.showing = ("editor", view.title)
+
+    def show_focus(self, *args: Any) -> None:
+        self.showing = ("focus",)
+
+    def show_playback(self, view: Any) -> None:
+        self.showing = ("playback",)
+
+    def show_message(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+class FakeCapture:
+    """Stands in for the link to the capture service, logging the commands sent."""
+
+    def __init__(self) -> None:
+        self.sent: List[Tuple[Command, Any]] = []
+
+    def send(self, command: Command, argument: Any = None) -> None:
+        self.sent.append((command, argument))
+
+
+class UiTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.screen = FakeScreen()
+        self.capture = FakeCapture()
+        hold_patch = mock.patch.object(ui, "HOLD_TO_GO_BACK", HOLD)
+        hold_patch.start()
+        self.addCleanup(hold_patch.stop)
+
+    def run_ui(self, events: Sequence[Event]) -> None:
+        """Runs a user interface through events after the capture service's status, then quits."""
+        Ui(self.screen, self.capture).run(queued([Event(EventKind.STATUS, STATUS), *events, Event(EventKind.QUIT)]))
+
+    def run_ui_holding(self, events: Sequence[Event]) -> None:
+        """Runs a user interface through events, then holds the button down for HOLD and lets go."""
+        held = queued([Event(EventKind.STATUS, STATUS), *events, Event(EventKind.BUTTON, True)])
+        running = threading.Thread(target=Ui(self.screen, self.capture).run, args=(held,))
+        running.start()
+        time.sleep(HOLD + SETTLE)
+        held.put(Event(EventKind.BUTTON, False))
+        held.put(Event(EventKind.QUIT))
+        running.join()
+
+    def test_applies_the_contrast_turned_to_when_editing_contrast(self) -> None:
+        self.run_ui([*open_menu(), turn(TO_SETTINGS), *press(), turn(TO_CONTRAST), *press(), turn(2)])
+
+        self.assertEqual(self.capture.sent[-1], (Command.APPLY_SETTINGS, Settings(contrast=20)))
+
+    def test_deletes_all_photos_and_videos_when_yes_is_pressed_on_delete_all(self) -> None:
+        self.run_ui([*open_menu(), turn(TO_SETTINGS), *press(), turn(TO_DELETE_ALL), *press(), turn(1), *press()])
+
+        self.assertEqual(self.capture.sent[-1], (Command.DELETE_ALL, None))
+
+    def test_deletes_nothing_when_no_is_pressed_on_delete_all(self) -> None:
+        self.run_ui([*open_menu(), turn(TO_SETTINGS), *press(), turn(TO_DELETE_ALL), *press(), *press()])
+
+        self.assertNotIn((Command.DELETE_ALL, None), self.capture.sent)
+
+    def test_goes_back_to_the_main_menu_when_holding_in_the_settings(self) -> None:
+        self.run_ui_holding([*open_menu(), turn(TO_SETTINGS), *press()])
+
+        self.assertEqual(self.screen.showing, ("menu", "Settings"))
+
+    def test_goes_back_to_the_settings_when_holding_while_editing_one(self) -> None:
+        self.run_ui_holding([*open_menu(), turn(TO_SETTINGS), *press(), turn(TO_CONTRAST), *press()])
+
+        self.assertEqual(self.screen.showing, ("menu", "Contrast"))
+
+    def test_keeps_focus_open_when_left_longer_than_the_menu_timeout(self) -> None:
+        events = queued([Event(EventKind.STATUS, STATUS), *open_menu(), *press()])  # Focus is the first item
+        running = threading.Thread(target=Ui(self.screen, self.capture).run, args=(events,))
+
+        with mock.patch.object(ui, "MENU_TIMEOUT", SETTLE / 3):
+            running.start()
+            time.sleep(SETTLE)
+            events.put(Event(EventKind.QUIT))
+            running.join()
+
+        self.assertEqual(self.screen.showing, ("focus",))
+
+
+if __name__ == "__main__":
+    unittest.main()

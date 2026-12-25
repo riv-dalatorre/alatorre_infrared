@@ -25,8 +25,9 @@ logger = logging.getLogger(__name__)
 # Turned while the button is held, then released, to open the menu, or in playback to delete: about
 # 90 degrees on a 20-detent knob.
 GESTURE_DETENTS = 5
-HOLD_TO_CLOSE_MENU = 1.0  # s
+HOLD_TO_GO_BACK = 1.0  # s
 MENU_TIMEOUT = 20.0  # s without input before the menu closes
+FOCUS_TIMEOUT = 60.0  # s; MENU_TIMEOUT for Focus, as fine-tuning the focus often takes longer
 ANIMATION_INTERVAL = 1 / 30  # s between frames while something moves; the panel takes ~36 ms a full frame
 TICK_INTERVAL = 0.1  # s between frames while a clock or spinner shows
 IDLE_INTERVAL = 0.5  # s between frames otherwise
@@ -39,11 +40,16 @@ POWER_OFF_LINES = ("Powering off", "Switch off once the", "yellow LED stays off"
 
 class _View(enum.Enum):
     VIEWFINDER = enum.auto()
-    MENU = enum.auto()  # turning moves between items
+    MENU = enum.auto()  # turning moves between the open menu's items
     EDIT = enum.auto()  # turning changes the selected item
     FOCUS = enum.auto()  # magnified preview; turning changes the magnification
     PLAYBACK = enum.auto()  # photos and videos taken
     DELETE = enum.auto()  # asks whether to delete the file playback shows
+
+
+class _Menu(enum.Enum):
+    MAIN = enum.auto()  # opened from the viewfinder
+    SETTINGS = enum.auto()  # opened from the main menu's Settings
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,6 +82,10 @@ def _shutter_label(shutter_us: int) -> str:
     return "%ds" % (shutter_us // 1000000)
 
 
+def _contrast_label(contrast: int) -> str:
+    return "%+d" % contrast if contrast else "0"
+
+
 def _ir_balance_label(ir_balance: bool) -> str:
     return "Auto" if ir_balance else "Off"
 
@@ -83,15 +93,20 @@ def _ir_balance_label(ir_balance: bool) -> str:
 _FORMAT_LABELS = {"jpeg": "JPG", "png": "PNG"}
 _ISO = _Choice("ISO", "iso", "iso", _iso_label)
 _SHUTTER = _Choice("Shutter", "shutter", "shutter_us", _shutter_label)
+_CONTRAST = _Choice("Contrast", "contrast", "contrast", _contrast_label)
 _MODE = _Choice("Mode", "camera", "mode", str.capitalize)
 _SIZE = _Choice("Photo size", "size", "photo_size", str)
 _FORMAT = _Choice("Format", "format", "image_format", _FORMAT_LABELS.__getitem__)
 _IR_BALANCE = _Choice("IR balance", "balance", "ir_balance", _ir_balance_label)
 _FOCUS = _Action("Focus", "focus")
 _PLAYBACK = _Action("Playback", "play")
+_SETTINGS = _Action("Settings", "settings")
 _POWER_OFF = _Action("Power off", "power")
 _EXIT = _Action("Exit", "exit")
-_EXPOSURE_ITEMS = (_ISO, _SHUTTER)  # edited beside the preview, to see their effect
+_DELETE_ALL = _Action("Delete all", "trash")
+_BACK = _Action("Back", "exit")  # to the main menu
+_CONFIRMED_ACTIONS = (_POWER_OFF, _DELETE_ALL)  # edited on a No/Yes wheel; pressing at Yes acts
+_PREVIEWED_ITEMS = (_ISO, _SHUTTER, _CONTRAST)  # edited beside the preview and its histogram, to see their effect
 _MenuItem = Union[_Choice, _Action]
 
 
@@ -101,8 +116,10 @@ class Ui:
     In the viewfinder the button works the shutter: the capture service takes a photo on the press,
     or starts or stops recording on the release, unless the side port has a plug in. Holding the
     button, turning the knob and letting go opens the menu instead, discarding any photo that press took.
-    Playback, from the menu, browses the photos and videos taken; holding goes back a step, and holding,
-    turning and letting go asks whether to delete the file shown.
+    Holding goes back a step: from editing a setting to its menu, from the settings to the main menu, and
+    from the main menu or Focus to the viewfinder. Playback, from the menu, browses the photos and videos
+    taken; holding there goes back a step too, and holding, turning and letting go asks whether to
+    delete the file shown.
 
     Input redraws the screen at once. Settings show their new value as soon as they are chosen,
     before the capture service confirms it.
@@ -115,12 +132,14 @@ class Ui:
         self._requested: Optional[Settings] = None  # sent to the capture service but not yet confirmed
         self._frame: Optional[numpy.ndarray] = None
         self._view = _View.VIEWFINDER
-        self._menu_scroll = Tween(0, SLIDE_TIME)  # target: the selected item's index, unwrapped
+        self._menu = _Menu.MAIN  # the one the menu view shows
+        # Targets: each menu's selected item's index, unwrapped; kept while it is not shown.
+        self._menu_scrolls = {menu: Tween(0, SLIDE_TIME) for menu in _Menu}
         self._menu_reveal = Tween(0, REVEAL_TIME)
         self._wheel = Tween(0, SLIDE_TIME)  # target: the index of the edited item's value
         self._zoom_index = 1
         self._playback = Playback(MEDIA_DIR)
-        self._power_off_chosen = False
+        self._confirmed = False  # Yes is chosen on the wheel of one of _CONFIRMED_ACTIONS
         self._delete_chosen = False
         self._powering_off = False
         self._power_off_failures = 0  # the capture service's count when power off was last chosen
@@ -220,19 +239,26 @@ class Ui:
         elif self._press_turns:  # turned in playback; a shorter turn is a delete given up on
             if self._press_turns >= GESTURE_DETENTS and self._playback.selected() is not None:
                 self._open_delete()
-        elif now - press_time < HOLD_TO_CLOSE_MENU:
+        elif now - press_time < HOLD_TO_GO_BACK:
             self._select(now)
         elif self._view is _View.DELETE:
             logger.info("Kept %s", os.path.basename(self._playback.selected()))
             self._view = _View.PLAYBACK
-        elif self._view is not _View.PLAYBACK or not self._playback.back():
+        elif self._view is _View.PLAYBACK:
+            if not self._playback.back():
+                self._close_menu("held")
+        elif self._view is _View.EDIT:
+            self._view = _View.MENU
+        elif self._view is _View.MENU and self._menu is _Menu.SETTINGS:
+            self._open_menu(_Menu.MAIN, now)
+        else:
             self._close_menu("held")
 
     def _release_in_viewfinder(self, now: float) -> None:
         if self._press_turns >= GESTURE_DETENTS:
             if self._press_shutter:
                 self._capture.send(Command.UNDO_BUTTON)
-            self._open_menu(now)
+            self._open_menu(_Menu.MAIN, now)
         elif self._press_turns == 0 and self._settings().mode == VIDEO:
             # A shorter turn is a menu gesture given up on, not a shutter press.
             self._capture.send(Command.SHUTTER_BUTTON)
@@ -248,7 +274,8 @@ class Ui:
         elif self._view is _View.DELETE:
             self._delete_chosen = detents > 0
         elif self._view is _View.MENU:
-            self._menu_scroll.set(self._menu_scroll.target + detents, now)
+            scroll = self._menu_scroll()
+            scroll.set(scroll.target + detents, now)
         elif self._view is _View.EDIT:
             self._edit(detents)
         elif self._view is _View.PLAYBACK:
@@ -260,10 +287,12 @@ class Ui:
                 self._capture.send(Command.ZOOM, FOCUS_ZOOMS[zoom_index])
                 logger.info("Focus %dx", FOCUS_ZOOMS[zoom_index])
 
-    def _open_menu(self, now: float) -> None:
-        logger.info("Menu opened")
+    def _open_menu(self, menu: _Menu, now: float) -> None:
+        """Slides menu into view with the item last selected in it selected."""
+        logger.info("%s menu opened", menu.name.capitalize())
         self._view = _View.MENU
-        self._menu_scroll.jump(self._selected_index())
+        self._menu = menu
+        self._menu_scroll().jump(self._selected_index())
         self._menu_reveal.jump(0)
         self._menu_reveal.set(1, now)
 
@@ -285,13 +314,16 @@ class Ui:
             self._capture.send(Command.ZOOM, 1)
             self._view = _View.MENU
         elif self._view is _View.EDIT:
-            if item is _POWER_OFF and self._power_off_chosen:
+            if item is _POWER_OFF and self._confirmed:
                 logger.info("Power off chosen")
                 self._capture.send(Command.POWER_OFF)
                 self._powering_off = True
                 self._power_off_failures = self._status.power_off_failures
-            else:
-                self._view = _View.MENU
+                return
+            if item is _DELETE_ALL and self._confirmed:
+                logger.info("Delete all chosen")
+                self._capture.send(Command.DELETE_ALL)
+            self._view = _View.MENU
         elif item is _FOCUS:
             logger.info("Focus %dx", FOCUS_ZOOMS[self._zoom_index])
             self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
@@ -300,18 +332,22 @@ class Ui:
             self._capture.send(Command.STOP_PREVIEW)  # frees the CPU for decoding video
             self._playback.open()
             self._view = _View.PLAYBACK
+        elif item is _SETTINGS:
+            self._open_menu(_Menu.SETTINGS, now)
+        elif item is _BACK:
+            self._open_menu(_Menu.MAIN, now)
         elif item is _EXIT:
             self._close_menu("Exit")
         else:
             logger.info("Editing %s", item.title)
-            self._power_off_chosen = False
+            self._confirmed = False
             self._view = _View.EDIT
             self._wheel.jump(self._wheel_values(item)[1])
 
     def _edit(self, detents: int) -> None:
         item = self._selected_item()
-        if item is _POWER_OFF:
-            self._power_off_chosen = detents > 0
+        if item in _CONFIRMED_ACTIONS:
+            self._confirmed = detents > 0
             return
         settings = self._settings()
         changed = settings.stepped(item.setting, detents)
@@ -320,7 +356,7 @@ class Ui:
         self._requested = changed
         self._capture.send(Command.APPLY_SETTINGS, changed)
         # A new mode adds or removes items, so put the selection back on this one.
-        self._menu_scroll.jump(self._menu_items().index(item))
+        self._menu_scroll().jump(self._menu_items().index(item))
 
     def _open_delete(self) -> None:
         logger.info("Asked to delete %s", os.path.basename(self._playback.selected()))
@@ -346,34 +382,40 @@ class Ui:
         return self._requested or self._status.settings
 
     def _menu_items(self) -> List[_MenuItem]:
-        items: List[_MenuItem] = [_ISO, _SHUTTER, _MODE]
+        """The open menu's items."""
+        if self._menu is _Menu.MAIN:
+            return [_FOCUS, _PLAYBACK, _SETTINGS, _POWER_OFF, _EXIT]
+        items: List[_MenuItem] = [_MODE, _ISO, _SHUTTER, _CONTRAST]
         if self._settings().mode != VIDEO:
-            items += [_SIZE, _FORMAT]
-        return items + [_IR_BALANCE, _FOCUS, _PLAYBACK, _POWER_OFF, _EXIT]
+            items += [_FORMAT, _SIZE]
+        return items + [_IR_BALANCE, _DELETE_ALL, _BACK]
+
+    def _menu_scroll(self) -> Tween:
+        return self._menu_scrolls[self._menu]
 
     def _selected_index(self) -> int:
-        return round(self._menu_scroll.target) % len(self._menu_items())
+        return round(self._menu_scroll().target) % len(self._menu_items())
 
     def _selected_item(self) -> _MenuItem:
         return self._menu_items()[self._selected_index()]
 
     def _wheel_values(self, item: _MenuItem) -> Tuple[List[str], int]:
         """Returns the labels of item's choices and the index of the current one."""
-        if item is _POWER_OFF:
-            return ["No", "Yes"], int(self._power_off_chosen)
+        if item in _CONFIRMED_ACTIONS:
+            return ["No", "Yes"], int(self._confirmed)
         settings = self._settings()
         choices = settings.choices(item.setting)
         return [item.label(choice) for choice in choices], choices.index(getattr(settings, item.setting))
 
     def _shows_preview(self) -> bool:
         if self._view is _View.EDIT:
-            return self._selected_item() in _EXPOSURE_ITEMS
+            return self._selected_item() in _PREVIEWED_ITEMS
         return self._view in (_View.VIEWFINDER, _View.FOCUS)
 
     def _frame_interval(self, now: float) -> float:
         """How soon the screen next changes when nothing happens."""
         playback = self._view is _View.PLAYBACK
-        moving = (self._menu_scroll.moving(now) or self._menu_reveal.moving(now) or self._wheel.moving(now)
+        moving = (self._menu_scroll().moving(now) or self._menu_reveal.moving(now) or self._wheel.moving(now)
                   or now - self._capture_time < TOAST_TIME or (playback and self._playback.moving(now)))
         holding = self._press_time is not None and self._view is not _View.VIEWFINDER
         if moving or holding:
@@ -392,7 +434,7 @@ class Ui:
             if self._playback.playing:
                 return False
             return now - max(self._last_input, self._playback.finished_at) > MENU_TIMEOUT
-        return now - self._last_input > MENU_TIMEOUT
+        return now - self._last_input > (FOCUS_TIMEOUT if self._view is _View.FOCUS else MENU_TIMEOUT)
 
     def _render_when_due(self) -> None:
         now = time.monotonic()
@@ -406,7 +448,7 @@ class Ui:
             self._screen.show_viewfinder(self._viewfinder_view(now))
         elif self._view is _View.MENU:
             entries = self._menu_entries()
-            self._screen.show_menu(entries, self._menu_scroll.value(now), self._menu_reveal.value(now), self._hold(now))
+            self._screen.show_menu(entries, self._menu_scroll().value(now), self._menu_reveal.value(now), self._hold(now))
         elif self._view is _View.EDIT:
             self._screen.show_editor(self._editor_view(now))
         elif self._view is _View.PLAYBACK:
@@ -456,8 +498,8 @@ class Ui:
         item = self._selected_item()
         values, index = self._wheel_values(item)
         self._wheel.set(index, now)  # follows the shown value, whether chosen here or confirmed later
-        danger = item is _POWER_OFF and self._power_off_chosen
-        preview = item in _EXPOSURE_ITEMS
+        danger = item in _CONFIRMED_ACTIONS and self._confirmed
+        preview = item in _PREVIEWED_ITEMS
         return EditorView(
             title=item.title,
             icon=item.icon,
@@ -483,10 +525,10 @@ class Ui:
         )
 
     def _hold(self, now: float) -> float:
-        """Progress of the current press towards HOLD_TO_CLOSE_MENU, from 0 to 1; turning in playback stops it."""
+        """Progress of the current press towards HOLD_TO_GO_BACK, from 0 to 1; turning in playback stops it."""
         if self._press_time is None or self._press_turns:
             return 0.0
-        return min(1.0, (now - self._press_time) / HOLD_TO_CLOSE_MENU)
+        return min(1.0, (now - self._press_time) / HOLD_TO_GO_BACK)
 
     def _gesture(self) -> float:
         """Progress of the current press's turn towards GESTURE_DETENTS, from 0 to 1."""

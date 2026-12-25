@@ -183,6 +183,29 @@ def _balance(pen: _Pen) -> None:
     pen.line([(3, 4.5), (21, 4.5)], 1.6)
 
 
+def _contrast(pen: _Pen) -> None:
+    """A ring with its right half filled."""
+    centre, outer, width = 12.0, 9.5, 1.8
+    pen.ring((centre, centre), outer, width)
+    inner = outer - width
+    pen.polygon([(centre + inner * math.cos(math.radians(angle)), centre + inner * math.sin(math.radians(angle)))
+                 for angle in range(-90, 91, 10)])
+
+
+def _settings(pen: _Pen) -> None:
+    """A gear: eight teeth round a ring."""
+    centre = 12.0
+    for k in range(8):
+        angle = math.radians(45 * k)
+        out_x, out_y = math.cos(angle), math.sin(angle)
+        across_x, across_y = -out_y, out_x
+        corners = ((6.5, 2.6), (10.8, 1.8), (10.8, -1.8), (6.5, -2.6))  # (distance out, half-width across)
+        pen.polygon([(centre + out * out_x + side * across_x, centre + out * out_y + side * across_y)
+                     for out, side in corners])
+    pen.circle((centre, centre), 7.6)
+    pen.circle((centre, centre), 3.4, ink=0)
+
+
 def _focus(pen: _Pen) -> None:
     pen.ring((10, 10), 7, 2)
     pen.line([(15.2, 15.2), (20.5, 20.5)], 3)
@@ -276,6 +299,8 @@ _DRAWINGS: Dict[str, Callable[[_Pen], None]] = {
     "size": _size,
     "format": _format,
     "balance": _balance,
+    "contrast": _contrast,
+    "settings": _settings,
     "focus": _focus,
     "power": _power,
     "exit": _exit,
