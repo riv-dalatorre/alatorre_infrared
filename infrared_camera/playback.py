@@ -198,7 +198,8 @@ class Playback:
             self._centre = (x + step, y) if self._turning is _Turning.PAN_X else (x, y + step)
         # Kept where the view stays within the photo, so panning past an edge is not undone by turning back.
         half = 0.5 / PHOTO_ZOOMS[self._zoom_index]
-        self._centre = tuple(min(1 - half, max(half, value)) for value in self._centre)
+        x, y = self._centre
+        self._centre = (min(1 - half, max(half, x)), min(1 - half, max(half, y)))
 
     def _browse_view(self, path: str, now: float, recording: bool) -> PlaybackView:
         position = self._scroll.value(now)

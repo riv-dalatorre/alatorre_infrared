@@ -6,7 +6,7 @@ import logging
 import queue
 import subprocess
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from .camera import Camera, CameraError
 from .events import Event, EventKind
@@ -89,7 +89,8 @@ class CaptureService:
         elif event.kind is EventKind.QUIT:
             self._running = False
 
-    def _run_command(self, command: Command, argument: object) -> None:
+    def _run_command(self, command: Command, argument: Any) -> None:
+        """Acts on command from the user interface; argument's type depends on it, as Command describes."""
         if command is Command.SHUTTER_BUTTON:
             logger.info("Shutter button%s", ", ignored: the side port has a plug in" if self._port_connected else "")
             self._button_capture = None if self._port_connected else self._trigger()
