@@ -3,6 +3,12 @@
 # Run as the user the camera should run as (pi). Safe to run again after every pull.
 set -euo pipefail
 
+# The services run as whoever runs this, so under sudo they would run as root and save to /root/DCIM.
+if ((EUID == 0)); then
+  echo "Run as the camera's user (pi), not root." >&2
+  exit 1
+fi
+
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 user=$(id -un)
 reboot_needed=false
