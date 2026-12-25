@@ -13,6 +13,13 @@ repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 user=$(id -un)
 reboot_needed=false
 
+# Raspbian moved Buster to legacy.raspbian.org; the address in Buster images now gives apt a 404.
+old_buster_source='http://raspbian\.raspberrypi\.org/raspbian/\? buster'
+if grep -q "^deb $old_buster_source" /etc/apt/sources.list; then
+  sudo sed -i "s#$old_buster_source#http://legacy.raspbian.org/raspbian/ buster#" /etc/apt/sources.list
+  echo "Switched /etc/apt/sources.list to legacy.raspbian.org"
+fi
+
 missing=()
 for package in python3-picamera python3-numpy python3-pil python3-rpi.gpio python3-spidev python3-pip \
     ffmpeg fonts-dejavu-core; do
