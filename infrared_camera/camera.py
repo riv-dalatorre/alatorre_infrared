@@ -31,6 +31,9 @@ _PREVIEW_PORT = 2
 _ANALOG_GAIN = mmal.MMAL_PARAMETER_GROUP_CAMERA + 0x59
 _DIGITAL_GAIN = mmal.MMAL_PARAMETER_GROUP_CAMERA + 0x5A
 _GREYWORLD_AWB = 10  # MMAL_PARAM_AWBMODE_GREYWORLD
+# (ISP contrast, spread of levels about mid-grey relative to the ISP's 0), measured on the HQ camera. Its
+# spread falls twice as fast below 0 as it rises above, so the ISP's own scale is not Settings.contrast's.
+_ISP_CONTRAST_SPREADS = ((-100, 0.0), (-50, 0.065), (0, 1.0), (100, 1.97))
 
 
 class CameraError(Exception):
@@ -76,6 +79,7 @@ class Camera:
             self._open()
         elif settings.ir_balance != previous.ir_balance:
             self._apply_balance()
+        self._picamera.contrast = _isp_contrast(settings.contrast)
         self._apply_exposure()
 
     def capture_photo(self) -> bytes:
@@ -153,7 +157,8 @@ class Camera:
         else:
             camera = picamera.PiCamera(resolution=VIDEO_RESOLUTION, framerate=VIDEO_FPS)
         camera.color_effects = (128, 128)
-        camera.contrast = 20
+        # The GPU applies it to the preview, photos and video alike, so photos take no longer.
+        camera.contrast = _isp_contrast(self._settings.contrast)
         self._picamera = camera
         self._long_frames = False
         self.set_zoom(self._zoom)  # a reopened camera starts unmagnified
@@ -226,6 +231,12 @@ class Camera:
             mmal.MMAL_RATIONAL_T(value.numerator, value.denominator),
         )
         picamera.exc.mmal_check(status, prefix="Failed to set gain")
+
+
+def _isp_contrast(contrast: int) -> int:
+    """Returns the ISP contrast that spreads levels about mid-grey 1 + contrast / 100 times as far as the ISP's 0."""
+    settings, spreads = zip(*_ISP_CONTRAST_SPREADS)
+    return round(float(numpy.interp(1 + contrast / 100, spreads, settings)))
 
 
 class _SplitResolutionCamera(picamera.PiCamera):

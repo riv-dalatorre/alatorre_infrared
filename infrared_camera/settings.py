@@ -24,6 +24,7 @@ _CHOICES = {
         1000000, 2000000, 3000000, 4000000, 5000000, 10000000, 15000000, 20000000,
         25000000, 30000000, 40000000, 50000000, 60000000,
     ),
+    "contrast": tuple(range(-100, 101, 10)),
     "photo_size": (PHOTO_12MP, PHOTO_3MP),
     "image_format": ("jpeg", "png"),
     "ir_balance": (False, True),
@@ -37,6 +38,9 @@ class Settings:
     mode: str = PHOTO
     iso: int = AUTO  # ISO speed; AUTO lets the camera choose the gain
     shutter_us: int = AUTO  # exposure time in microseconds; AUTO lets the camera choose
+    # Levels spread about mid-grey 1 + contrast / 100 times as far as the camera makes them: -100 is flat
+    # grey, -50 half the spread, 100 twice.
+    contrast: int = 0
     photo_size: str = PHOTO_12MP
     image_format: str = "jpeg"
     # Scale green and blue to red's level, undoing the Bayer filter's infrared attenuation;
