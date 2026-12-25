@@ -65,7 +65,8 @@ class MediaStoreTest(unittest.TestCase):
 
     def test_numbers_after_the_highest_existing_file_when_earlier_ones_were_deleted(self) -> None:
         for name in ("AIR0002.jpg", "AIR0007.png", "AIR0005.mp4", "notes.txt"):
-            open(os.path.join(self.directory, name), "w").close()
+            with open(os.path.join(self.directory, name), "w"):
+                pass
         store = MediaStore(self.directory)
 
         paths = [store.new_path("jpg"), store.new_path("mp4")]
@@ -123,14 +124,31 @@ class MediaStoreTest(unittest.TestCase):
             store.discard(path)
         os.chmod(self.directory, 0o700)
 
-    def test_leaves_no_file_when_a_saved_video_is_discarded(self) -> None:
+    def test_leaves_no_file_when_a_video_waiting_to_be_muxed_is_discarded(self) -> None:
+        ffmpeg = self.use_fake_ffmpeg()
+        store = MediaStore(self.directory)
+        muxing, waiting = store.new_path("mp4"), store.new_path("mp4")
+        for path in (muxing, waiting):
+            write_bytes(stream_path(path), b"stream")
+            store.save_video(path)
+        self.assertTrue(appears(ffmpeg + ".started"))
+
+        store.discard(waiting)
+        write_bytes(ffmpeg + ".released", b"")
+        store.close()
+
+        self.assertEqual(os.listdir(self.directory), [os.path.basename(muxing)])
+
+    def test_leaves_no_file_when_a_video_is_discarded_while_being_muxed(self) -> None:
+        ffmpeg = self.use_fake_ffmpeg()
         store = MediaStore(self.directory)
         path = store.new_path("mp4")
-        with open(stream_path(path), "wb") as file:
-            file.write(b"stream")
-
+        write_bytes(stream_path(path), b"stream")
         store.save_video(path)
+        self.assertTrue(appears(ffmpeg + ".started"))
+
         store.discard(path)
+        write_bytes(ffmpeg + ".released", b"")
         store.close()
 
         self.assertEqual(os.listdir(self.directory), [])
@@ -240,7 +258,8 @@ class MediaFilesTest(unittest.TestCase):
         finished = ["AIR0009.jpg", "AIR0010.mp4", "AIR0100.png", "AIR0101.JPG"]
         unfinished = ["AIR0102.h264", "AIR0103.jpg.part", "AIR0104.mp4.part", "notes.txt"]
         for name in finished + unfinished:
-            open(os.path.join(self.directory, name), "w").close()
+            with open(os.path.join(self.directory, name), "w"):
+                pass
 
         listed = media_files(self.directory)
 
