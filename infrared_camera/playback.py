@@ -128,7 +128,7 @@ class Playback:
                 self._centre = CENTRE
             elif not recording and path not in self._unplayable:
                 player = self._player_for(path)
-                if player is not None:
+                if player is not None and not player.failed:
                     self._mode = _Mode.VIDEO
                     self._toggle_video(now)
         elif self._mode is _Mode.PHOTO:

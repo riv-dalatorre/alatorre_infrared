@@ -43,7 +43,8 @@ class VideoPlayer:
         self._frames: Dict[int, numpy.ndarray] = {}
         self._run: Optional[_Run] = None
         self._closed = False
-        self._thread = LoggedThread(target=self._decode, name="video-decoder", daemon=True)
+        # Not a daemon, so the UI's exit waits for it to close the GPU decoder rather than cutting it off.
+        self._thread = LoggedThread(target=self._decode, name="video-decoder")
         self._thread.start()
 
     @property
@@ -62,8 +63,8 @@ class VideoPlayer:
         return not self.failed and (shown is None or self._position - shown > _LATE)
 
     def toggle(self, now: float) -> None:
-        """Pauses, or plays from the current frame; from the start again if at the end."""
-        if self.playing:
+        """Pauses, or plays from the current frame; from the start again if at the end. Once failed, it stays paused."""
+        if self.playing or self.failed:
             self._playing_since = None
             return
         if self._position >= self.frame_count - 1:
@@ -76,8 +77,16 @@ class VideoPlayer:
         self._move_to(max(0, min(self.frame_count - 1, self._position + frames)))
 
     def frame(self, now: float) -> Optional[numpy.ndarray]:
-        """Moves on to the frame due now when playing, and returns the latest decoded frame up to it."""
-        if self._playing_since is not None:
+        """Moves on to the frame due now when playing, and returns the latest decoded frame up to it.
+
+        Playing holds while `waiting`, such as while the decoder starts, so it never skips frames it has
+        not shown, and stops if decoding fails.
+        """
+        if self.failed:
+            self._playing_since = None
+        elif self._playing_since is not None and self.waiting:
+            self._playing_since = (now, self._position)
+        elif self._playing_since is not None:
             started, start_position = self._playing_since
             due = start_position + int((now - started) * self.frame_rate)
             if due >= self.frame_count - 1:
@@ -90,11 +99,13 @@ class VideoPlayer:
             return None if shown is None else self._frames[shown]
 
     def close(self) -> None:
+        """Stops decoding and returns at once; the decoder thread then closes the GPU decoder and the file.
+
+        Waiting for it took seconds while the thread still imported picamera, on the first video after boot.
+        """
         with self._changed:
             self._closed = True
             self._changed.notify_all()
-        self._thread.join()
-        self._video.close()
 
     def _shown_index(self) -> Optional[int]:
         """The latest decoded frame up to position; call holding self._changed."""
@@ -130,6 +141,8 @@ class VideoPlayer:
         except Exception:
             logger.exception("Cannot decode video")
             self._fail()
+        finally:
+            self._video.close()
 
     def _fail(self) -> None:
         with self._changed:
