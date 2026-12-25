@@ -155,6 +155,7 @@ class Camera:
         camera.contrast = 20
         self._picamera = camera
         self._long_frames = False
+        self.set_zoom(self._zoom)  # a reopened camera starts unmagnified
         self._apply_balance()
         self._start_preview()
 

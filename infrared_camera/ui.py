@@ -186,7 +186,9 @@ class Ui:
     def _on_status(self, status: CaptureStatus) -> None:
         if self._status is None:
             logger.info("Capture service connected")
-            self._capture.send(Command.START_PREVIEW)  # a user interface that stopped in playback left it stopped
+            # A user interface that stopped in playback left the preview stopped, or in Focus, magnified.
+            self._capture.send(Command.START_PREVIEW)
+            self._capture.send(Command.ZOOM, 1)
         elif status.last_capture and status.last_capture != self._status.last_capture:
             self._capture_time = time.monotonic()
             if self._view in (_View.PLAYBACK, _View.DELETE):
