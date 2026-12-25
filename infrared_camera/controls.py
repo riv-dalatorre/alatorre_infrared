@@ -18,8 +18,8 @@ ENCODER_B_PIN = 24
 PORT_TRIGGER_PIN = 21  # side-port contact grounded while the plugged-in switch is closed
 PORT_DETECT_PIN = 20  # side-port contact grounded while a plug is in
 
-POLL_INTERVAL = 0.005  # s
-SWITCH_SETTLE = 0.004  # s; so a change counts once two polls in a row see it
+POLL_INTERVAL = 0.005  # s between samples of a switch while it settles
+SWITCH_SETTLE = 0.004  # s; so a change counts once two samples in a row see it
 # A plug brushes the trigger contact as it slides in. Waiting for the detect contact to settle
 # means that brush arrives while the port still counts as empty, so it takes no photo.
 PORT_DETECT_SETTLE = 0.3  # s
@@ -73,14 +73,19 @@ class _Switch:
 
     def __init__(self, pin: int, settle: float, kind: EventKind) -> None:
         self.kind = kind
-        self._pin = pin
+        self.pin = pin
         self._settle = settle
         self.closed = GPIO.input(pin) == GPIO.LOW
         self._change_seen: Optional[float] = None  # when the input was first seen differing from `closed`
 
+    @property
+    def settling(self) -> bool:
+        """Whether the last sample differed from `closed`, so update must sample again."""
+        return self._change_seen is not None
+
     def update(self, now: float) -> bool:
         """Samples the input; returns True when `closed` changes."""
-        if (GPIO.input(self._pin) == GPIO.LOW) == self.closed:
+        if (GPIO.input(self.pin) == GPIO.LOW) == self.closed:
             self._change_seen = None
             return False
         if self._change_seen is None:
@@ -93,22 +98,41 @@ class _Switch:
 
 
 class _SwitchPoller:
-    """Polls switches every POLL_INTERVAL in a background thread and posts their changes."""
+    """Posts switches' changes from a background thread, which wakes on an edge of any of their
+    inputs and samples them every POLL_INTERVAL until all have settled.
+
+    Polling all the time instead took 9 % of the Pi Zero's CPU in each service.
+    """
 
     def __init__(self, events: "queue.SimpleQueue[Event]", switches: List[_Switch]) -> None:
         self._events = events
         self._switches = switches
         self._stopping = threading.Event()
+        self._edge = threading.Event()
+        for switch in switches:
+            GPIO.add_event_detect(switch.pin, GPIO.BOTH, callback=lambda channel: self._edge.set())
         self._thread = LoggedThread(target=self._poll, name="switch-poller", daemon=True)
         self._thread.start()
 
     def close(self) -> None:
         self._stopping.set()
+        self._edge.set()
         self._thread.join()
+        for switch in self._switches:
+            GPIO.remove_event_detect(switch.pin)
 
     def _poll(self) -> None:
-        while not self._stopping.wait(POLL_INTERVAL):
-            now = time.monotonic()
-            for switch in self._switches:
-                if switch.update(now):
-                    self._events.put(Event(switch.kind, switch.closed))
+        while True:
+            self._edge.wait()
+            self._edge.clear()  # an edge from here on wakes the next round
+            if self._stopping.is_set():
+                return
+            while True:
+                now = time.monotonic()
+                for switch in self._switches:
+                    if switch.update(now):
+                        self._events.put(Event(switch.kind, switch.closed))
+                if not any(switch.settling for switch in self._switches):
+                    break
+                if self._stopping.wait(POLL_INTERVAL):
+                    return
