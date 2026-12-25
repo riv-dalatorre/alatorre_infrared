@@ -4,6 +4,7 @@ Importing picamera takes seconds on a Pi Zero, so import this module only when p
 """
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Callable, Optional, Tuple
 
@@ -12,6 +13,8 @@ from picamera import mmal, mmalobj
 
 from .logs import LoggedThread
 from .mp4 import Mp4Video
+
+logger = logging.getLogger(__name__)
 
 _INPUT_BUFFERS = 4
 # With one, the resizer waits for each frame's Python callback: 31 fps. Four make 35 fps, above the camera's 30.
@@ -23,22 +26,30 @@ class GpuDecoder:
 
     For each decoded frame it calls on_frame(index, rgb) from a GPU callback thread, rgb being a
     height x width x 3 array of `size`. Before sending each frame to the GPU it calls
-    may_feed(index), which may block briefly, and waits while that returns False.
+    may_feed(index), which may block briefly, and waits while that returns False. If decoding fails
+    part way, such as on a file that can no longer be read, it logs why, calls on_error() from
+    either thread, and decodes no further.
 
     Raises picamera.PiCameraError if the GPU cannot set up the decoder, such as when out of memory.
     Uses the VPU resizer: the ISP, which would be faster, is the camera's.
     """
 
     def __init__(self, video: Mp4Video, start: int, size: Tuple[int, int],
-                 on_frame: Callable[[int, numpy.ndarray], None], may_feed: Callable[[int], bool]) -> None:
+                 on_frame: Callable[[int, numpy.ndarray], None], may_feed: Callable[[int], bool],
+                 on_error: Callable[[], None]) -> None:
         self._video = video
         self._next = start
         self._size = size
         self._on_frame = on_frame
         self._may_feed = may_feed
+        self._on_error = on_error
         self._stopping = threading.Event()
         self._decoder = mmalobj.MMALVideoDecoder()
-        self._resizer = mmalobj.MMALResizer()
+        try:
+            self._resizer = mmalobj.MMALResizer()
+        except BaseException:
+            self._decoder.close()
+            raise
         self._input = self._decoder.inputs[0]
         self._input_pool: Optional[mmalobj.MMALPortPool] = None
         self._padded_size = size  # set by _connect
@@ -93,13 +104,17 @@ class GpuDecoder:
             component.close()
 
     def _feed(self) -> None:
-        while not self._stopping.is_set():
-            if self._next >= self._video.frame_count:
-                if self._send(b"", mmal.MMAL_BUFFER_HEADER_FLAG_EOS):
-                    return
-            elif self._may_feed(self._next) and self._send(self._video.read_frame(self._next),
-                                                         mmal.MMAL_BUFFER_HEADER_FLAG_FRAME_END):
-                self._next += 1
+        try:
+            while not self._stopping.is_set():
+                if self._next >= self._video.frame_count:
+                    if self._send(b"", mmal.MMAL_BUFFER_HEADER_FLAG_EOS):
+                        return
+                elif self._may_feed(self._next) and self._send(self._video.read_frame(self._next),
+                                                             mmal.MMAL_BUFFER_HEADER_FLAG_FRAME_END):
+                    self._next += 1
+        except Exception:  # the thread's top level: whatever reading or sending a frame raised
+            logger.exception("Cannot feed frame %d to the video decoder", self._next)
+            self._on_error()
 
     def _send(self, data: bytes, flags: int) -> bool:
         """Sends data as frame self._next once a buffer is free; returns False if none came free in time."""
@@ -113,15 +128,21 @@ class GpuDecoder:
         return True
 
     def _on_output(self, port: mmalobj.MMALPort, buffer: mmalobj.MMALBuffer) -> bool:
-        # The end-of-stream buffer carries pixels too, but they are not a frame and its pts is garbage.
-        if buffer.length and not buffer.flags & mmal.MMAL_BUFFER_HEADER_FLAG_EOS:
-            width, height = self._size
-            padded_width, padded_height = self._padded_size
-            with buffer as data:  # the buffer's memory itself, read once by the copy below
-                pixels = numpy.frombuffer(data, numpy.uint8, padded_width * padded_height * 4)
-                rgb = pixels.reshape(padded_height, padded_width, 4)[:height, :width, :3].copy()
-            self._on_frame(buffer.pts, rgb)
-        return bool(buffer.flags & mmal.MMAL_BUFFER_HEADER_FLAG_EOS)
+        """Takes a frame from the GPU; returns True for no more."""
+        try:
+            # The end-of-stream buffer carries pixels too, but they are not a frame and its pts is garbage.
+            if buffer.length and not buffer.flags & mmal.MMAL_BUFFER_HEADER_FLAG_EOS:
+                width, height = self._size
+                padded_width, padded_height = self._padded_size
+                with buffer as data:  # the buffer's memory itself, read once by the copy below
+                    pixels = numpy.frombuffer(data, numpy.uint8, padded_width * padded_height * 4)
+                    rgb = pixels.reshape(padded_height, padded_width, 4)[:height, :width, :3].copy()
+                self._on_frame(buffer.pts, rgb)
+            return bool(buffer.flags & mmal.MMAL_BUFFER_HEADER_FLAG_EOS)
+        except Exception:  # the GPU callback thread's top level: an error there would only reach stderr
+            logger.exception("Cannot take a frame from the video decoder")
+            self._on_error()
+            return True
 
 
 def _release(port: object, buffer: object) -> None:

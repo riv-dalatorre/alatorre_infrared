@@ -114,22 +114,27 @@ class VideoPlayer:
             from .gpu_video import GpuDecoder  # slow: imports picamera
             while True:
                 with self._changed:
-                    self._changed.wait_for(lambda: self._closed or self._position not in self._frames)
-                    if self._closed:
+                    self._changed.wait_for(lambda: self._closed or self.failed or self._position not in self._frames)
+                    if self._closed or self.failed:
                         return
                     run = _Run(self._video.keyframe_before(self._position))
                     self._run = run
                 decoder = GpuDecoder(self._video, run.start, self.size,
                                      lambda index, rgb, run=run: self._store(run, index, rgb),
-                                     lambda index, run=run: self._may_feed(run, index))
+                                     lambda index, run=run: self._may_feed(run, index), self._fail)
                 try:
                     with self._changed:
-                        self._changed.wait_for(lambda: self._closed or self._stale(run))
+                        self._changed.wait_for(lambda: self._closed or self.failed or self._stale(run))
                 finally:
                     decoder.close()
         except Exception:
             logger.exception("Cannot decode video")
+            self._fail()
+
+    def _fail(self) -> None:
+        with self._changed:
             self.failed = True
+            self._changed.notify_all()
 
     def _stale(self, run: _Run) -> bool:
         """Whether run can no longer bring the frame at position in reasonable time."""
