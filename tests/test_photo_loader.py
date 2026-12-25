@@ -7,9 +7,11 @@ import tempfile
 import time
 import unittest
 from typing import Tuple
+from unittest import mock
 
 from PIL import Image
 
+from infrared_camera import photo_loader
 from infrared_camera.photo_loader import CENTRE, PhotoLoader, embedded_thumbnail
 
 THUMBNAIL_SIZE = (16, 12)
@@ -144,6 +146,29 @@ class PhotoLoaderTest(unittest.TestCase):
         _, loading = self._loader.view(self._path, 2, CENTRE)
 
         self.assertFalse(loading)
+
+    def test_renders_again_after_release_when_a_render_was_under_way(self) -> None:
+        self._loader.view(self._path, 2, CENTRE)
+
+        self._loader.release()
+        self._loader.close()  # waits for the render under way
+        _, loading = self._loader.view(self._path, 2, CENTRE)
+
+        self.assertTrue(loading)
+
+    def test_keeps_the_thumbnail_shown_last_when_the_cache_overflows(self) -> None:
+        paths = [os.path.join(self._sandbox.name, "AIR%04d.jpg" % number) for number in range(2, 5)]
+        for path in paths:
+            with open(path, "wb") as file:
+                file.write(jpeg_with_thumbnail(Image.new("RGB", THUMBNAIL_SIZE)))
+        with mock.patch.object(photo_loader, "_THUMBNAILS_KEPT", 2):
+            first = self._loader.thumbnail(paths[0])
+            self._loader.thumbnail(paths[1])
+            self._loader.thumbnail(paths[0])
+
+            self._loader.thumbnail(paths[2])
+
+            self.assertIs(self._loader.thumbnail(paths[0]), first)
 
     def test_releases_its_memory_when_the_worker_process_died_while_idle(self) -> None:
         self.settled_view(2, CENTRE)

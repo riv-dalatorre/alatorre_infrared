@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 
 CENTRE = (0.5, 0.5)
 _WORKER_NICENESS = 10  # added to the UI's
-_PIXELS_KEPT = 1000000  # in renders cached for going back to, about 3 MB: a hundred photos, or a few magnified
-_THUMBNAILS_KEPT = 64  # about 25 kB each
+_PIXELS_KEPT = 1000000  # in renders cached for going back to, about 4 MB: a hundred photos, or a few magnified
+_THUMBNAILS_KEPT = 64  # about 34 kB each
 _MARGIN = 1.0  # views rendered beyond each side of a magnified view
 _PREFETCH_MARGIN = 0.5  # views of rendered margin left on a side when the next render starts
 _EXIF_SEGMENT = b"\xff\xe1"
@@ -90,13 +90,15 @@ class PhotoLoader:
 
     def thumbnail(self, path: str) -> Optional[Image.Image]:
         """Returns the thumbnail embedded in a JPEG, fitted to the size, or None if there is none."""
-        if path not in self._thumbnails:
-            thumbnail = embedded_thumbnail(path)
-            if thumbnail is not None and thumbnail.size[0] >= self._size[0]:
-                self._sharp_thumbnails.add(path)  # the camera embeds ones bigger than the screen; old photos have smaller
-            self._thumbnails[path] = _fit(thumbnail, self._size)
-            if len(self._thumbnails) > _THUMBNAILS_KEPT:
-                self._sharp_thumbnails.discard(self._thumbnails.popitem(last=False)[0])
+        if path in self._thumbnails:
+            self._thumbnails.move_to_end(path)
+            return self._thumbnails[path]
+        thumbnail = embedded_thumbnail(path)
+        if thumbnail is not None and thumbnail.size[0] >= self._size[0]:
+            self._sharp_thumbnails.add(path)  # the camera embeds ones bigger than the screen; old photos have smaller
+        self._thumbnails[path] = _fit(thumbnail, self._size)
+        if len(self._thumbnails) > _THUMBNAILS_KEPT:
+            self._sharp_thumbnails.discard(self._thumbnails.popitem(last=False)[0])  # the least recently shown
         return self._thumbnails[path]
 
     def release(self) -> None:
@@ -106,6 +108,7 @@ class PhotoLoader:
         self._sharp_thumbnails.clear()
         self._failed.clear()
         self._wanted = None
+        self._running = None  # its render, if still under way, is dropped when done
         if self._executor is not None:
             try:
                 self._executor.submit(_forget)
