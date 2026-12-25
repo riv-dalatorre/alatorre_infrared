@@ -35,19 +35,21 @@ class Display:
         self._shown: Optional[Image.Image] = None
 
     def show(self, image: Image.Image) -> None:
-        """Draws a WIDTH x HEIGHT RGB image."""
+        """Draws a WIDTH x HEIGHT RGB image, which must not change afterwards: it is kept to compare the next with."""
         if self._shown is None:
             box = (0, 0, self.WIDTH, self.HEIGHT)
         else:
             box = ImageChops.difference(image, self._shown).getbbox()
             if box is None:
                 return
-        self._shown = image.copy()
+        self._shown = image
         left, top, right, bottom = box
         # The panel is portrait, addressed in its own rows and columns: landscape column x is its
         # row WIDTH - 1 - x, and landscape row y its column y.
         self._lcd.set_window(top, self.WIDTH - right, bottom - 1, self.WIDTH - 1 - left)
         GPIO.output(DC_PIN, GPIO.HIGH)  # what follows is pixel data, not a command
+        # Through the library's SPI device: a whole screen took 23 ms this way on the Pi, and 42 ms
+        # through the library's data(), which sends with spidev's full-duplex xfer3.
         self._lcd._spi.writebytes2(_rgb565(image.crop(box).transpose(Image.ROTATE_90)))
 
 

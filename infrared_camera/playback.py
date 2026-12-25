@@ -7,6 +7,7 @@ import logging
 import os
 from typing import List, Optional, OrderedDict, Set, Tuple
 
+import numpy
 from PIL import Image
 
 from .animation import Tween
@@ -57,6 +58,7 @@ class Playback:
         self._player: Optional[VideoPlayer] = None  # the selected video's, from when browsing stops on it
         self._player_path = ""
         self._video_stills: OrderedDict[str, Image.Image] = collections.OrderedDict()  # the frame last shown of each
+        self._still_frame: Optional[numpy.ndarray] = None  # the player's frame its video's still was made from
         self._unplayable: Set[str] = set()
         self._loading = False  # the last view had something on its way
 
@@ -263,7 +265,8 @@ class Playback:
             return self._photos.thumbnail(path), False
         if selected and self._player is not None and self._player_path == path and not self._player.failed:
             frame = self._player.frame(now)
-            if frame is not None:
+            if frame is not None and frame is not self._still_frame:
+                self._still_frame = frame
                 self._keep_still(path, Image.fromarray(frame))
             return self._video_stills.get(path), frame is None
         return self._video_stills.get(path), False
@@ -294,6 +297,7 @@ class Playback:
             self._player.close()
             self._player = None
             self._player_path = ""
+            self._still_frame = None
 
 
 def _next_turning(turning: _Turning) -> _Turning:

@@ -254,9 +254,11 @@ class Ui:
         elif self._view is _View.PLAYBACK:
             self._playback.turn(detents, now)
         else:
-            self._zoom_index = max(0, min(len(FOCUS_ZOOMS) - 1, self._zoom_index + detents))
-            self._capture.send(Command.ZOOM, FOCUS_ZOOMS[self._zoom_index])
-            logger.info("Focus %dx", FOCUS_ZOOMS[self._zoom_index])
+            zoom_index = max(0, min(len(FOCUS_ZOOMS) - 1, self._zoom_index + detents))
+            if zoom_index != self._zoom_index:
+                self._zoom_index = zoom_index
+                self._capture.send(Command.ZOOM, FOCUS_ZOOMS[zoom_index])
+                logger.info("Focus %dx", FOCUS_ZOOMS[zoom_index])
 
     def _open_menu(self, now: float) -> None:
         logger.info("Menu opened")
