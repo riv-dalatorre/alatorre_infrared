@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import os
 import queue
 import subprocess
 import time
@@ -13,7 +12,7 @@ from .camera import Camera, CameraError
 from .events import Event, EventKind
 from .link import CaptureStatus, Command, UiConnection
 from .settings import PHOTO, Settings, SettingsFile
-from .storage import MediaStore, stream_path
+from .storage import MediaStore, media_name, stream_path
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +148,7 @@ class CaptureService:
         self._notice_until = 0.0
         path = self._store.new_path(_EXTENSIONS[settings.image_format])
         self._store.save(path, data)
-        self._last_capture = _name(path)
+        self._last_capture = media_name(path)
         logger.info("Photo %s", path)
         return path
 
@@ -163,7 +162,7 @@ class CaptureService:
             return None
         self._recording_path = path
         self._recording_since = time.monotonic()
-        self._last_capture = _name(path)
+        self._last_capture = media_name(path)
         logger.info("Recording %s", path)
         return path
 
@@ -197,7 +196,7 @@ class CaptureService:
 
     def _forget(self, path: str) -> None:
         """Stops showing path as the last capture."""
-        if self._last_capture == _name(path):
+        if self._last_capture == media_name(path):
             self._last_capture = ""
 
     def _apply_settings(self, settings: Settings) -> None:
@@ -238,10 +237,6 @@ class CaptureService:
         self._ui.send_status(status)
         self._sent_status = status
         self._sent_time = now
-
-
-def _name(path: str) -> str:
-    return os.path.splitext(os.path.basename(path))[0]
 
 
 def _changes(old: Settings, new: Settings) -> str:

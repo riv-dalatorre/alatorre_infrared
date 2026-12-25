@@ -13,6 +13,7 @@ import picamera
 import picamera.array
 from picamera import mmal
 
+from .fit import fit_size
 from .settings import AUTO, PHOTO, PHOTO_3MP, VIDEO_FPS, Settings
 
 STILL_RESOLUTION = picamera.PiResolution(4056, 3040)  # 12 MP photos, from the still port
@@ -163,7 +164,7 @@ class Camera:
         if not self._preview_on:
             return
         resolution = VIEWFINDER_RESOLUTION if self._settings.mode == PHOTO else VIDEO_RESOLUTION
-        size = _fit(resolution, self._preview_box)
+        size = fit_size(resolution, self._preview_box)
         self._picamera.start_recording(
             _PreviewOutput(self._picamera, size, self._on_preview),
             format="rgb",
@@ -266,12 +267,3 @@ class _PreviewOutput(picamera.array.PiRGBAnalysis):
 
     def analyze(self, array: numpy.ndarray) -> None:
         self._callback(array)
-
-
-def _fit(resolution: Tuple[int, int], box: Tuple[int, int]) -> Tuple[int, int]:
-    """Returns the largest size with resolution's aspect ratio that fits in box."""
-    width, height = resolution
-    box_width, box_height = box
-    if width * box_height > height * box_width:
-        return box_width, round(box_width * height / width)
-    return round(box_height * width / height), box_height

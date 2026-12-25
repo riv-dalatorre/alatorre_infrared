@@ -36,6 +36,11 @@ def media_files(directory: str) -> List[str]:
     return [os.path.join(directory, name) for _, name in sorted(numbered)]
 
 
+def media_name(path: str) -> str:
+    """Returns what a photo or video is called: its file's name without the extension, such as AIR0012."""
+    return os.path.splitext(os.path.basename(path))[0]
+
+
 def stream_path(path: str) -> str:
     """Where the video saved at path is recorded as raw H.264 before save_video muxes it."""
     return os.path.splitext(path)[0] + ".h264"

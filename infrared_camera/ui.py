@@ -18,7 +18,7 @@ from .link import CaptureConnection, CaptureStatus, Command
 from .playback import Playback
 from .screen import ACCENT, RED, TOAST_TIME, EditorView, MenuEntry, Screen, ViewfinderView
 from .settings import AUTO, VIDEO, VIDEO_FPS, Settings
-from .storage import MEDIA_DIR
+from .storage import MEDIA_DIR, media_name
 
 logger = logging.getLogger(__name__)
 
@@ -401,7 +401,7 @@ class Ui:
         if self._powering_off:
             self._screen.show_message(POWER_OFF_LINES, RED, icon="power")
         elif self._status is None:
-            self._screen.show_message(["Waiting for camera"], spinner_step=_spinner_step(now))
+            self._screen.show_message(["Waiting for camera"], spinner_step=icons.spinner_step(now))
         elif self._view is _View.VIEWFINDER:
             self._screen.show_viewfinder(self._viewfinder_view(now))
         elif self._view is _View.MENU:
@@ -412,7 +412,7 @@ class Ui:
         elif self._view is _View.PLAYBACK:
             view = self._playback.view(now, recording=self._status.recording_since is not None)
             self._screen.show_playback(dataclasses.replace(
-                view, hold=self._hold(now), gesture=self._gesture(), spinner_step=_spinner_step(now)))
+                view, hold=self._hold(now), gesture=self._gesture(), spinner_step=icons.spinner_step(now)))
         elif self._view is _View.DELETE:
             self._screen.show_editor(self._delete_view(now))
         else:
@@ -471,9 +471,8 @@ class Ui:
 
     def _delete_view(self, now: float) -> EditorView:
         self._wheel.set(int(self._delete_chosen), now)
-        name = os.path.splitext(os.path.basename(self._playback.selected()))[0]
         return EditorView(
-            title="Delete %s?" % name,
+            title="Delete %s?" % media_name(self._playback.selected()),
             icon="trash",
             values=["No", "Yes"],
             position=self._wheel.value(now),
@@ -494,10 +493,6 @@ class Ui:
         if self._press_time is None:
             return 0.0
         return min(1.0, self._press_turns / GESTURE_DETENTS)
-
-
-def _spinner_step(now: float) -> int:
-    return int(now * icons.SPINNER_STEPS) % icons.SPINNER_STEPS  # a turn a second
 
 
 def _size_label(size_bytes: int) -> str:

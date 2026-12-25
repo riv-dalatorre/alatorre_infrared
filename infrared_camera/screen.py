@@ -184,8 +184,7 @@ class Screen:
         image = Image.new("RGB", (_WIDTH, _HEIGHT))
         if view.preview:
             self._paste_frame(image, view.frame)
-            image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
-            image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
+            _draw_panel(image)
             self._draw_wheel(image, view, (_PANEL_LEFT + 2, 13, _WIDTH - 2, 55), "body", 14, PANEL)
             self._draw_text(image, view.title, "body", (_PANEL_CENTRE, 1), WHITE, "centre")
             if view.frame is not None:
@@ -205,8 +204,7 @@ class Screen:
         x, y = (left + right) // 2, (top + bottom) // 2
         for box in ((x - 9, y, x - 3, y + 1), (x + 3, y, x + 9, y + 1), (x, y - 9, x + 1, y - 3), (x, y + 3, x + 1, y + 9)):
             image.paste(ACCENT, box)
-        image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
-        image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
+        _draw_panel(image)
         self._paste_icon(image, "focus", 18, (_PANEL_CENTRE, 14), ACCENT)
         self._draw_text(image, zoom, "big", (_PANEL_CENTRE, 30), WHITE, "centre")
         dots_left = _PANEL_CENTRE - (zoom_count * 8 - 3) // 2
@@ -228,8 +226,7 @@ class Screen:
             self._paste_mask(image, icons.spinner(12, view.spinner_step), corner, ACCENT)
         if view.region is not None:
             self._draw_map(image, view.region)
-        image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
-        image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
+        _draw_panel(image)
         self._draw_text(image, view.title, "body", (_PANEL_CENTRE, 2), WHITE, "centre")
         self._draw_text(image, view.detail, "small", (_PANEL_CENTRE, 14), GREY, "centre")
         if view.notice:
@@ -277,8 +274,7 @@ class Screen:
         self._display.show(image)
 
     def _draw_status_panel(self, image: Image.Image, view: ViewfinderView) -> None:
-        image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
-        image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
+        _draw_panel(image)
         header = (_PANEL_TEXT_LEFT + 6, 9)
         if view.recording is not None:
             blink = RED if view.recording % 1 < 0.6 else RED_SHADE
@@ -334,8 +330,7 @@ class Screen:
         image.paste(BLACK, (centre_x - 23, centre_y - 23), backdrop)
         corner = (centre_x - 17, centre_y - 17)
         self._paste_mask(image, icons.rounded_rectangle(34, 34, 17, line=3), corner, DIM)
-        step = int(seconds * icons.SPINNER_STEPS) % icons.SPINNER_STEPS
-        self._paste_mask(image, icons.spinner(34, step), corner, ACCENT)
+        self._paste_mask(image, icons.spinner(34, icons.spinner_step(seconds)), corner, ACCENT)
         self._draw_text(image, "%ds" % seconds, "label", (centre_x, centre_y - 7), WHITE, "centre")
 
     def _draw_banner(self, image: Image.Image, text: str) -> None:
@@ -486,6 +481,12 @@ class Screen:
 
     def _paste_mask(self, image: Image.Image, mask: Image.Image, corner: Tuple[int, int], colour: Colour) -> None:
         image.paste(colour, corner, mask)
+
+
+def _draw_panel(image: Image.Image) -> None:
+    """Fills the panel beside the preview box, behind the one-pixel rule between them."""
+    image.paste(PANEL, (_PANEL_LEFT, 0, _WIDTH, _HEIGHT))
+    image.paste(RULE, (_PANEL_LEFT - 1, 0, _PANEL_LEFT, _HEIGHT))
 
 
 def _draw_gesture(image: Image.Image, progress: float, colour: Colour) -> None:

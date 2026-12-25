@@ -15,7 +15,7 @@ from .link import PREVIEW_BOX
 from .mp4 import Mp4Error
 from .photo_loader import CENTRE, PhotoLoader, view_region
 from .screen import PlaybackSlide, PlaybackView
-from .storage import media_files
+from .storage import media_files, media_name
 from .video_player import VideoPlayer
 
 logger = logging.getLogger(__name__)
@@ -225,7 +225,7 @@ class Playback:
         if not notice:
             hints.append(("press", "Play" if video else "Open"))
         hints.append(("hold", "Exit"))
-        return PlaybackView(slides=slides, title=_title(path),
+        return PlaybackView(slides=slides, title=media_name(path),
                             detail="%d/%d" % (round(self._scroll.target) + 1, len(self._files)), value="",
                             value_icon="video" if video else "camera", progress=None, region=None, notice=notice,
                             hints=hints, loading=loading)
@@ -235,7 +235,7 @@ class Playback:
         image, loading = self._photos.view(path, zoom, self._centre)
         notice = "Can't open" if image is None and not loading else ""
         press = "Back" if zoom == 1 else _next_turning(self._turning).value
-        return PlaybackView(slides=[PlaybackSlide(0.0, image, False)], title=_title(path), detail="Zoom",
+        return PlaybackView(slides=[PlaybackSlide(0.0, image, False)], title=media_name(path), detail="Zoom",
                             value="%dx" % zoom, value_icon="", progress=None,
                             region=None if zoom == 1 else view_region(zoom, self._centre), notice=notice,
                             hints=[("turn", self._turning.value), ("press", press), ("hold", "Back")], loading=loading)
@@ -246,7 +246,7 @@ class Playback:
         image = None if frame is None else Image.fromarray(frame)
         last = max(1, player.frame_count - 1)
         hints = [("turn", "Frame"), ("press", "Pause" if player.playing else "Play"), ("hold", "Back")]
-        return PlaybackView(slides=[PlaybackSlide(0.0, image, True)], title=_title(path),
+        return PlaybackView(slides=[PlaybackSlide(0.0, image, True)], title=media_name(path),
                             detail="of %s" % _time_label(player.frame_count / player.frame_rate, tenths=False),
                             # Tenths only when paused: a label changing every frame costs a text render each.
                             value=_time_label(player.position / player.frame_rate, tenths=not player.playing),
@@ -307,10 +307,6 @@ def _next_turning(turning: _Turning) -> _Turning:
 
 def _is_video(path: str) -> bool:
     return path.lower().endswith(".mp4")
-
-
-def _title(path: str) -> str:
-    return os.path.splitext(os.path.basename(path))[0]
 
 
 def _time_label(seconds: float, tenths: bool) -> str:

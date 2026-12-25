@@ -7,6 +7,7 @@ from typing import Dict, Optional, Tuple
 
 import numpy
 
+from .fit import fit_size
 from .logs import LoggedThread
 from .mp4 import Mp4Video
 
@@ -30,9 +31,7 @@ class VideoPlayer:
 
     def __init__(self, path: str, box: Tuple[int, int]) -> None:
         self._video = Mp4Video(path)
-        width, height = self._video.size
-        scale = min(box[0] / width, box[1] / height)
-        self.size = (round(width * scale), round(height * scale))
+        self.size = fit_size(self._video.size, box)
         self.frame_count = self._video.frame_count
         self.frame_rate = self._video.frame_rate
         self.finished_at = float("-inf")  # time.monotonic() when playing last reached the end

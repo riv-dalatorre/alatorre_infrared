@@ -19,6 +19,8 @@ from typing import NamedTuple, Optional, OrderedDict, Set, Tuple
 
 from PIL import Image
 
+from .fit import fit_size
+
 logger = logging.getLogger(__name__)
 
 CENTRE = (0.5, 0.5)
@@ -233,7 +235,7 @@ def _render(path: str, region: Region, zoom: int, size: Tuple[int, int]) -> Imag
     # The file rather than the image is closed on leaving: closing the image would free the pixels kept.
     with open(path, "rb") as file:
         image = Image.open(file)
-        fitted = _fit_size(image.size, size)
+        fitted = fit_size(image.size, size)
         scaled = (fitted[0] * zoom, fitted[1] * zoom)  # the whole photo's size at this zoom
         if _decoded is None or _decoded[0] != path or _decoded[1].size[0] < min(image.size[0], scaled[0]):
             _decoded = None  # frees the last photo before decoding the next
@@ -280,14 +282,8 @@ def _crop(render: _Render, region: Region, zoom: int) -> Image.Image:
     return render.image.resize(size, Image.BILINEAR, box=box)
 
 
-def _fit_size(size: Tuple[int, int], box: Tuple[int, int]) -> Tuple[int, int]:
-    """Returns the largest size of size's shape within box."""
-    scale = min(box[0] / size[0], box[1] / size[1])
-    return max(1, round(size[0] * scale)), max(1, round(size[1] * scale))
-
-
 def _fit(image: Optional[Image.Image], size: Tuple[int, int]) -> Optional[Image.Image]:
     """Returns image scaled to the largest size of its shape within size."""
     if image is None:
         return None
-    return image.resize(_fit_size(image.size, size), Image.BILINEAR)
+    return image.resize(fit_size(image.size, size), Image.BILINEAR)

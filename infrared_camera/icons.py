@@ -26,6 +26,11 @@ def icon(name: str, size: int) -> Image.Image:
     return pen.mask(size)
 
 
+def spinner_step(seconds: float) -> int:
+    """Returns the step a spinner turning once a second has reached after seconds."""
+    return int(seconds * SPINNER_STEPS) % SPINNER_STEPS
+
+
 @functools.lru_cache(maxsize=None)
 def spinner(size: int, step: int) -> Image.Image:
     """Returns a size x size mask of a quarter ring at one of SPINNER_STEPS positions round the circle."""
