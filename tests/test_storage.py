@@ -245,6 +245,22 @@ class MediaStoreTest(unittest.TestCase):
 
         self.assertEqual(os.listdir(self.directory), [os.path.basename(stream_path(path))])
 
+    def test_leaves_only_other_files_when_all_photos_and_videos_are_discarded(self) -> None:
+        for name in ("AIR0001.jpg", "AIR0002.mp4", "notes.txt"):
+            write_bytes(os.path.join(self.directory, name), b"kept until discarded")
+        card_ready = threading.Event()
+        store = MediaStore(self.directory)
+        queued_photo, unmuxed_video = store.new_path("jpg"), store.new_path("mp4")
+        write_bytes(stream_path(unmuxed_video), b"stream")
+        with mock.patch("os.fsync", side_effect=lambda descriptor: card_ready.wait()):
+            store.save(queued_photo, b"photo")
+
+            store.discard_all()
+            card_ready.set()
+            store.close()
+
+        self.assertEqual(os.listdir(self.directory), ["notes.txt"])
+
 
 class MediaFilesTest(unittest.TestCase):
     def setUp(self) -> None:

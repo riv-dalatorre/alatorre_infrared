@@ -108,6 +108,12 @@ class CaptureService:
             self._store.discard(argument)
             self._forget(argument)
             logger.info("Deleted %s", argument)
+        elif command is Command.DELETE_ALL:
+            if self._recording_path is not None:
+                self._stop_recording()
+            self._store.discard_all()
+            self._last_capture = ""
+            logger.info("Deleted all photos and videos")
         elif command is Command.POWER_OFF:
             logger.info("Powering off")
             # systemd then stops this service, which finishes any recording and queued photos. A video

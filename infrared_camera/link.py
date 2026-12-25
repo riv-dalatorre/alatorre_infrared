@@ -43,6 +43,7 @@ class Command(enum.Enum):
     START_PREVIEW = enum.auto()
     DELETE_FILE = enum.auto()  # argument: the path of a photo or video chosen in playback
     POWER_OFF = enum.auto()
+    DELETE_ALL = enum.auto()  # every photo and video, including any recording under way
 
 
 @dataclasses.dataclass(frozen=True)

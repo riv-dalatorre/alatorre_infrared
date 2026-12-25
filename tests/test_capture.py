@@ -120,6 +120,15 @@ class CaptureServiceTest(unittest.TestCase):
 
         self.assertEqual(len(os.listdir(self.media_dir)), photos_while_held)
 
+    def test_deletes_every_photo_when_delete_all_is_chosen(self) -> None:
+        camera = FakeCamera(Settings(mode=PHOTO))
+
+        self.run_service(camera, queued(
+            command(Command.SHUTTER_BUTTON), command(Command.SHUTTER_BUTTON), command(Command.DELETE_ALL),
+            Event(EventKind.QUIT)))
+
+        self.assertEqual(os.listdir(self.media_dir), [])
+
 
 if __name__ == "__main__":
     unittest.main()

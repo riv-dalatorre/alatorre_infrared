@@ -102,6 +102,14 @@ class MediaStore:
                 return
         _remove(path)
 
+    def discard_all(self) -> None:
+        """Deletes every photo and video: queued, finished, or a stream left unmuxed."""
+        with self._lock:
+            self._pending.clear()
+        for name in os.listdir(self._directory):
+            if _NUMBERED_FILE.match(name):
+                _remove(os.path.join(self._directory, name))
+
     def free_bytes(self) -> int:
         stats = os.statvfs(self._directory)
         return stats.f_bavail * stats.f_frsize
