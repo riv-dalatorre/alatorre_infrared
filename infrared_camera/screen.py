@@ -247,11 +247,12 @@ class Screen:
         self._display.show(image)
 
     def show_message(self, lines: Sequence[str], colour: Colour = WHITE, icon: str = "",
-                     spinner_step: Optional[int] = None) -> None:
+                     spinner_step: Optional[int] = None, progress: Optional[float] = None) -> None:
         """Draws an icon or a spinner (a step from 0 to icons.SPINNER_STEPS) above lines of text,
-        the first in colour, all centred."""
+        the first in colour, all centred, and under them a bar filled to progress, from 0 to 1, unless it is None."""
         image = Image.new("RGB", (_WIDTH, _HEIGHT))
-        y = (_HEIGHT - 14 * len(lines)) // 2
+        bar_height = 0 if progress is None else 6
+        y = (_HEIGHT - 14 * len(lines) - bar_height) // 2
         if icon or spinner_step is not None:
             y += 13
             centre = (_WIDTH // 2, y - 17)
@@ -264,6 +265,10 @@ class Screen:
             font, line_colour = ("label", colour) if index == 0 else ("small", GREY)
             self._draw_text(image, line, font, (_WIDTH // 2, y), line_colour, "centre")
             y += 14
+        if progress is not None:
+            left, right = 30, _WIDTH - 30
+            image.paste(DIM, (left, y + 2, right, y + 5))
+            image.paste(ACCENT, (left, y + 2, left + round((right - left) * progress), y + 5))
         self._display.show(image)
 
     def show_splash(self) -> None:

@@ -14,11 +14,13 @@ import numpy
 from . import icons
 from .animation import Tween
 from .events import Event, EventKind
+from .google_photos import Problem
 from .link import CaptureConnection, CaptureStatus, Command
 from .playback import Playback
-from .screen import ACCENT, RED, TOAST_TIME, EditorView, MenuEntry, Screen, ViewfinderView
+from .screen import ACCENT, GREEN, RED, TOAST_TIME, Colour, EditorView, MenuEntry, Screen, ViewfinderView
 from .settings import AUTO, VIDEO, VIDEO_FPS, Settings
 from .storage import MEDIA_DIR, media_name
+from .sync import Sync, SyncPhase, SyncStatus
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,7 @@ class _View(enum.Enum):
     FOCUS = enum.auto()  # magnified preview; turning changes the magnification
     PLAYBACK = enum.auto()  # photos and videos taken
     DELETE = enum.auto()  # asks whether to delete the file playback shows
+    SYNC = enum.auto()  # checks whether Sync can upload, asks whether to, and shows the upload and its result
 
 
 class _Menu(enum.Enum):
@@ -101,6 +104,7 @@ _IR_BALANCE = _Choice("IR balance", "balance", "ir_balance", _ir_balance_label)
 _FOCUS = _Action("Focus", "focus")
 _PLAYBACK = _Action("Playback", "play")
 _SETTINGS = _Action("Settings", "settings")
+_SYNC = _Action("Sync", "sync")
 _POWER_OFF = _Action("Power off", "power")
 _EXIT = _Action("Exit", "exit")
 _DELETE_ALL = _Action("Delete all", "trash")
@@ -108,6 +112,16 @@ _BACK = _Action("Back", "exit")  # to the main menu
 _CONFIRMED_ACTIONS = (_POWER_OFF, _DELETE_ALL)  # edited on a No/Yes wheel; pressing at Yes acts
 _PREVIEWED_ITEMS = (_ISO, _SHUTTER, _CONTRAST)  # edited beside the preview and its histogram, to see their effect
 _MenuItem = Union[_Choice, _Action]
+# What Sync says when it can't upload: the problem, then what to do about it.
+_SYNC_PROBLEMS = {
+    Problem.NOT_SET_UP: ("Not set up", "Set up Google Photos: README"),
+    Problem.SETUP_INVALID: ("Setup invalid", "Check the setup: README"),
+    Problem.NO_WIFI: ("No Wi-Fi", "Join a known network"),
+    Problem.OFFLINE: ("Can't reach Google", "Check the internet"),
+    Problem.ACCESS_EXPIRED: ("Access expired", "Authorize again: README"),
+    Problem.REFUSED: ("Google refused", "Try later; see logs/ui.log"),
+    Problem.ERROR: ("Sync failed", "See logs/ui.log"),
+}
 
 
 class Ui:
@@ -119,15 +133,18 @@ class Ui:
     Holding goes back a step: from editing a setting to its menu, from the settings to the main menu, and
     from the main menu or Focus to the viewfinder. Playback, from the menu, browses the photos and videos
     taken; holding there goes back a step too, and holding, turning and letting go asks whether to
-    delete the file shown.
+    delete the file shown. Sync, from the menu, uploads to Google Photos what it hasn't before; while it
+    uploads, the knob does nothing.
 
     Input redraws the screen at once. Settings show their new value as soon as they are chosen,
     before the capture service confirms it.
     """
 
-    def __init__(self, screen: Screen, capture: CaptureConnection) -> None:
+    def __init__(self, screen: Screen, capture: CaptureConnection, sync: Sync) -> None:
         self._screen = screen
         self._capture = capture
+        self._sync = sync
+        self._sync_continue = False  # Continue, not Back, is chosen on Sync's wheel
         self._status: Optional[CaptureStatus] = None  # None until the capture service reports
         self._requested: Optional[Settings] = None  # sent to the capture service but not yet confirmed
         self._frame: Optional[numpy.ndarray] = None
@@ -197,6 +214,8 @@ class Ui:
             self._running = False
         elif self._status is None:
             return  # without the capture service the knob has nothing to control
+        elif self._uploading():
+            return  # uploading takes most of the CPU, so the knob starts nothing else until it ends
         elif event.kind is EventKind.BUTTON:
             self._on_button(event.value)
         elif event.kind is EventKind.TURN:
@@ -249,6 +268,8 @@ class Ui:
                 self._close_menu("held")
         elif self._view is _View.EDIT:
             self._view = _View.MENU
+        elif self._view is _View.SYNC:
+            self._close_sync()
         elif self._view is _View.MENU and self._menu is _Menu.SETTINGS:
             self._open_menu(_Menu.MAIN, now)
         else:
@@ -280,6 +301,8 @@ class Ui:
             self._edit(detents)
         elif self._view is _View.PLAYBACK:
             self._playback.turn(detents, now)
+        elif self._view is _View.SYNC:
+            self._sync_continue = detents > 0
         else:
             zoom_index = max(0, min(len(FOCUS_ZOOMS) - 1, self._zoom_index + detents))
             if zoom_index != self._zoom_index:
@@ -313,6 +336,13 @@ class Ui:
             logger.info("Focus closed")
             self._capture.send(Command.ZOOM, 1)
             self._view = _View.MENU
+        elif self._view is _View.SYNC:
+            status = self._sync.status()
+            if status.phase is SyncPhase.READY and status.files and self._sync_continue:
+                logger.info("Sync started, %d files", status.files)
+                self._sync.start()
+            else:
+                self._close_sync()
         elif self._view is _View.EDIT:
             if item is _POWER_OFF and self._confirmed:
                 logger.info("Power off chosen")
@@ -334,6 +364,13 @@ class Ui:
             self._view = _View.PLAYBACK
         elif item is _SETTINGS:
             self._open_menu(_Menu.SETTINGS, now)
+        elif item is _SYNC:
+            logger.info("Sync opened")
+            self._capture.send(Command.STOP_PREVIEW)  # Sync shows none, and uploading needs the CPU it takes
+            self._sync.check()
+            self._sync_continue = False
+            self._wheel.jump(0)
+            self._view = _View.SYNC
         elif item is _BACK:
             self._open_menu(_Menu.MAIN, now)
         elif item is _EXIT:
@@ -374,8 +411,19 @@ class Ui:
         elif self._view in (_View.PLAYBACK, _View.DELETE):
             self._playback.close()
             self._capture.send(Command.START_PREVIEW)
+        elif self._view is _View.SYNC:
+            self._capture.send(Command.START_PREVIEW)
         self._view = _View.VIEWFINDER
         self._press_time = None  # a press held through a timeout must not work the shutter on release
+
+    def _close_sync(self) -> None:
+        """Goes back from Sync to the main menu."""
+        logger.info("Sync closed")
+        self._capture.send(Command.START_PREVIEW)
+        self._view = _View.MENU
+
+    def _uploading(self) -> bool:
+        return self._view is _View.SYNC and self._sync.status().phase is SyncPhase.UPLOADING
 
     def _settings(self) -> Settings:
         """The settings to show: the latest chosen, or else the capture service's."""
@@ -384,7 +432,7 @@ class Ui:
     def _menu_items(self) -> List[_MenuItem]:
         """The open menu's items."""
         if self._menu is _Menu.MAIN:
-            return [_FOCUS, _PLAYBACK, _SETTINGS, _POWER_OFF, _EXIT]
+            return [_FOCUS, _PLAYBACK, _SETTINGS, _SYNC, _POWER_OFF, _EXIT]
         items: List[_MenuItem] = [_MODE, _ISO, _SHUTTER, _CONTRAST]
         if self._settings().mode != VIDEO:
             items += [_FORMAT, _SIZE]
@@ -421,8 +469,9 @@ class Ui:
         if moving or holding:
             return ANIMATION_INTERVAL
         status = self._status
+        checking = self._view is _View.SYNC and self._sync.status().phase in (SyncPhase.IDLE, SyncPhase.CHECKING)
         if (status is None or status.recording_since is not None or status.exposing_since is not None
-                or (playback and self._playback.loading())):
+                or (playback and self._playback.loading()) or checking):
             return TICK_INTERVAL
         return IDLE_INTERVAL
 
@@ -434,6 +483,8 @@ class Ui:
             if self._playback.playing:
                 return False
             return now - max(self._last_input, self._playback.finished_at) > MENU_TIMEOUT
+        if self._view is _View.SYNC and self._sync.status().phase in (SyncPhase.UPLOADING, SyncPhase.FINISHED):
+            return False  # an upload can't be left, and its result waits to be seen
         return now - self._last_input > (FOCUS_TIMEOUT if self._view is _View.FOCUS else MENU_TIMEOUT)
 
     def _render_when_due(self) -> None:
@@ -457,6 +508,8 @@ class Ui:
                 view, hold=self._hold(now), gesture=self._gesture(), spinner_step=icons.spinner_step(now)))
         elif self._view is _View.DELETE:
             self._screen.show_editor(self._delete_view(now))
+        elif self._view is _View.SYNC:
+            self._show_sync(now)
         else:
             zoom = FOCUS_ZOOMS[self._zoom_index]
             self._screen.show_focus(self._frame, "%dx" % zoom, self._zoom_index, len(FOCUS_ZOOMS), self._hold(now))
@@ -524,6 +577,33 @@ class Ui:
             hold=self._hold(now),
         )
 
+    def _show_sync(self, now: float) -> None:
+        status = self._sync.status()
+        if status.phase in (SyncPhase.IDLE, SyncPhase.CHECKING):
+            self._screen.show_message(["Sync", "Checking Wi-Fi and Google"], spinner_step=icons.spinner_step(now))
+        elif status.phase is SyncPhase.NOT_READY:
+            self._screen.show_message(_SYNC_PROBLEMS[status.problem], RED, icon="sync")
+        elif status.phase is SyncPhase.READY and not status.files:
+            self._screen.show_message(["All synced", "Nothing new to upload"], GREEN, icon="sync")
+        elif status.phase is SyncPhase.READY:
+            self._wheel.set(int(self._sync_continue), now)
+            self._screen.show_editor(EditorView(
+                title="%s to sync" % _files_label(status.files),
+                icon="sync",
+                values=["Back", "Continue"],
+                position=self._wheel.value(now),
+                accent=ACCENT,
+                preview=False,
+                frame=None,
+                hold=self._hold(now),
+            ))
+        elif status.phase is SyncPhase.UPLOADING:
+            done = "%d of %s" % (status.uploaded + status.rejected, _files_label(status.files))
+            self._screen.show_message(["Syncing", done], icon="sync", progress=status.progress)
+        else:
+            lines, colour = _sync_result(status)
+            self._screen.show_message(lines, colour, icon="sync")
+
     def _hold(self, now: float) -> float:
         """Progress of the current press towards HOLD_TO_GO_BACK, from 0 to 1; turning in playback stops it."""
         if self._press_time is None or self._press_turns:
@@ -535,6 +615,20 @@ class Ui:
         if self._press_time is None:
             return 0.0
         return min(1.0, self._press_turns / GESTURE_DETENTS)
+
+
+def _sync_result(status: SyncStatus) -> Tuple[List[str], Colour]:
+    """Returns what the screen says when an upload ends, and the colour of its first line."""
+    uploaded = "%d of %s uploaded" % (status.uploaded, _files_label(status.files))
+    if status.problem is not None:
+        return [*_SYNC_PROBLEMS[status.problem], uploaded], RED
+    if status.rejected:
+        return ["%d rejected by Google" % status.rejected, uploaded, "See logs/ui.log"], RED
+    return ["Synced", uploaded], GREEN
+
+
+def _files_label(count: int) -> str:
+    return "1 file" if count == 1 else "%d files" % count
 
 
 def _size_label(size_bytes: int) -> str:

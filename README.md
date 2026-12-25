@@ -35,7 +35,7 @@ To update: `git pull && ./setup.sh`.
 | In the menu: press | Open or edit the item; press again to finish editing |
 | In the menu: hold 1 s and release | Go back: from editing to the list, from Settings to the main menu, from the main menu to the viewfinder |
 
-The main menu has Focus, Playback, Settings, Power off and Exit. Settings has Mode, ISO, Shutter,
+The main menu has Focus, Playback, Settings, Sync, Power off and Exit. Settings has Mode, ISO, Shutter,
 Contrast, Format and Photo size (photo mode only), IR balance, Delete all and Back.
 
 ISO, Shutter and Contrast are edited beside the preview and its histogram. Contrast spreads the levels
@@ -72,6 +72,83 @@ stops; if the power goes before that, the `.h264` stays and plays in VLC, or con
 `ffmpeg -r 30 -i AIR0001.h264 -c copy AIR0001.mp4`.
 
 Settings persist in `~/.config/infrared-camera/settings.json`.
+
+## Google Photos sync
+
+**Sync** (in the menu) uploads the photos and videos it hasn't uploaded before to a Google Photos
+library over Wi-Fi, oldest first. It checks the Wi-Fi and Google's access, then says how many files
+are waiting: turn to Continue and press to upload them, or press on Back. While it uploads, the screen
+shows its progress and the knob does nothing until it ends. If it can't start, or has to stop, it says
+why; press to go back to the menu. Nothing runs for Sync until it is chosen.
+
+Uploads go to the library, not an album, and count against the Google account's storage. They ran at
+about 1 MB/s on this camera's Wi-Fi, so 3 GB takes about 50 minutes. Each file uploaded is listed in
+`~/DCIM/.google-photos-uploaded`; delete that file to upload everything again. A file Google rejects
+stays waiting, and `logs/ui.log` says why.
+
+Setting it up takes three steps, each done once.
+
+### 1. Wi-Fi
+
+The camera joins any network it knows. To add one, such as a phone's hotspot: `sudo raspi-config`,
+then System Options, Wireless LAN.
+
+### 2. A Google Cloud project
+
+On any computer, signed in to any Google account:
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project, such as
+   "Infrared camera".
+2. APIs & Services, Library: find **Photos Library API** and enable it.
+3. Google Auth Platform (APIs & Services, OAuth consent screen), Get started: name the app, such as
+   "Infrared camera", give your email address where asked, and choose the **External** audience.
+4. Data Access, Add or remove scopes: under Manually add scopes, paste
+   `https://www.googleapis.com/auth/photoslibrary.appendonly`, then Add to table, Update and Save.
+5. Audience: **Publish app**, so that the publishing status is In production. While it is in Testing,
+   Google ends the camera's access after 7 days. An app only you use needs no verification by Google.
+6. Clients, Create client: application type **Desktop app**, any name. Download its JSON file.
+7. Copy that file to the camera as `client_secret.json` in pi's home directory:
+   `scp client_secret_*.json pi@<camera address>:client_secret.json`
+
+### 3. Authorize the camera
+
+**A. On the camera's own desktop.** Connect a screen to the camera's mini HDMI port, and a keyboard
+and mouse to its USB port through an OTG adapter. Log in at the console as pi, then free memory for
+the browser and start the desktop:
+
+```sh
+sudo systemctl stop infrared-ui infrared-capture
+startx
+```
+
+On the desktop, open a terminal and run:
+
+```sh
+cd ~/alatorre_infrared
+python3 -m infrared_camera.authorize_google_photos ~/client_secret.json
+```
+
+Chromium opens Google's page, which takes a minute or so on a Pi Zero; the terminal also prints its
+address. Sign in to the account the photos should go to. At "Google hasn't verified this app", choose
+Advanced, then Go to Infrared camera (unsafe). Tick the box to add to your Google Photos library, if
+there is one, and Continue. The page then says the camera is authorized and the terminal says where
+it saved the credentials. Close Chromium and restart the camera with `sudo reboot`.
+
+**B. From another computer's browser**, if the camera's browser can't sign in. On that computer:
+
+```sh
+ssh -L 8765:127.0.0.1:8765 pi@<camera address>
+cd ~/alatorre_infrared
+python3 -m infrared_camera.authorize_google_photos ~/client_secret.json
+```
+
+Open the address it prints in that computer's browser, then sign in and allow access as in A. Google
+sends the browser back to `http://127.0.0.1:8765`, which the SSH tunnel takes to the camera.
+
+Either way, the credentials are saved in `~/.config/infrared-camera/google-photos.json`, readable
+only by pi, and `client_secret.json` can be deleted. Sync then keeps working without signing in again,
+unless the camera's access is removed in the Google account's security settings or Sync goes unused
+for six months. Sync then says "Access expired": authorize the camera again.
 
 ## Wiring (BCM numbering)
 

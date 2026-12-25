@@ -206,6 +206,16 @@ def _settings(pen: _Pen) -> None:
     pen.circle((centre, centre), 3.4, ink=0)
 
 
+def _sync(pen: _Pen) -> None:
+    """A cloud with an arrow cut into it, pointing up."""
+    pen.circle((7.5, 14.5), 4.5)
+    pen.circle((12.5, 10), 6.5)
+    pen.circle((17.5, 14.5), 4.5)
+    pen.rectangle((7.5, 12, 17.5, 19))
+    pen.line([(12.5, 17.5), (12.5, 9.5)], 2, ink=0)
+    pen.line([(9.2, 12.8), (12.5, 9.5), (15.8, 12.8)], 2, ink=0)
+
+
 def _focus(pen: _Pen) -> None:
     pen.ring((10, 10), 7, 2)
     pen.line([(15.2, 15.2), (20.5, 20.5)], 3)
@@ -301,6 +311,7 @@ _DRAWINGS: Dict[str, Callable[[_Pen], None]] = {
     "balance": _balance,
     "contrast": _contrast,
     "settings": _settings,
+    "sync": _sync,
     "focus": _focus,
     "power": _power,
     "exit": _exit,

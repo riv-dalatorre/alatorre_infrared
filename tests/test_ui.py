@@ -7,8 +7,10 @@ from typing import Any, List, Sequence, Tuple
 from unittest import mock
 
 from infrared_camera.events import Event, EventKind
+from infrared_camera.google_photos import Problem
 from infrared_camera.link import CaptureStatus, Command
 from infrared_camera.settings import Settings
+from infrared_camera.sync import SyncPhase, SyncStatus
 
 if importlib.util.find_spec("RPi") is None:
     raise unittest.SkipTest("needs RPi.GPIO, which only the Pi has")
@@ -21,8 +23,9 @@ STATUS = CaptureStatus(
 )
 HOLD = 0.1  # s, patched in as ui.HOLD_TO_GO_BACK
 SETTLE = 0.3  # s past a hold or timeout before the user interface is checked
-# Turns from the main menu's first item, Focus, to Settings; and from the settings' first item, Mode, to two of its items.
+# Turns from the main menu's first item, Focus, to two of its items; and from the settings' first item, Mode, to two of its.
 TO_SETTINGS = 2
+TO_SYNC = 3
 TO_CONTRAST = 3
 TO_DELETE_ALL = -2  # back past Back, the last item
 
@@ -48,8 +51,8 @@ def queued(events: Sequence[Event]) -> "queue.SimpleQueue[Event]":
 
 
 class FakeScreen:
-    """Stands in for the screen, keeping what it last showed other than a message: the kind of view
-    and, for a menu or editor, the item at its centre."""
+    """Stands in for the screen, keeping what it last showed before the camera stopped: the kind of view
+    and, for a menu or editor, the item at its centre, or for a message its first line."""
 
     def __init__(self) -> None:
         self.showing: Tuple[str, ...] = ()
@@ -69,8 +72,9 @@ class FakeScreen:
     def show_playback(self, view: Any) -> None:
         self.showing = ("playback",)
 
-    def show_message(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    def show_message(self, lines: Sequence[str], colour: Any = None, icon: str = "", **kwargs: Any) -> None:
+        if icon != "power":  # the camera stopping, as every run ends
+            self.showing = ("message", lines[0])
 
 
 class FakeCapture:
@@ -83,22 +87,49 @@ class FakeCapture:
         self.sent.append((command, argument))
 
 
+class FakeSync:
+    """Stands in for Sync, reporting the status a test gives it and noting whether uploading was started."""
+
+    def __init__(self) -> None:
+        self.reported = SyncStatus(SyncPhase.READY, problem=None, files=3, uploaded=0, rejected=0, progress=0.0)
+        self.started = False
+
+    def check(self) -> None:
+        pass
+
+    def start(self) -> None:
+        self.started = True
+
+    def status(self) -> SyncStatus:
+        return self.reported
+
+
 class UiTest(unittest.TestCase):
     def setUp(self) -> None:
         self.screen = FakeScreen()
         self.capture = FakeCapture()
+        self.sync = FakeSync()
         hold_patch = mock.patch.object(ui, "HOLD_TO_GO_BACK", HOLD)
         hold_patch.start()
         self.addCleanup(hold_patch.stop)
 
     def run_ui(self, events: Sequence[Event]) -> None:
         """Runs a user interface through events after the capture service's status, then quits."""
-        Ui(self.screen, self.capture).run(queued([Event(EventKind.STATUS, STATUS), *events, Event(EventKind.QUIT)]))
+        Ui(self.screen, self.capture, self.sync).run(queued([Event(EventKind.STATUS, STATUS), *events, Event(EventKind.QUIT)]))
+
+    def run_ui_settled(self, events: Sequence[Event]) -> None:
+        """Runs a user interface through events, then quits once SETTLE has let it finish moving."""
+        pending = queued([Event(EventKind.STATUS, STATUS), *events])
+        running = threading.Thread(target=Ui(self.screen, self.capture, self.sync).run, args=(pending,))
+        running.start()
+        time.sleep(SETTLE)
+        pending.put(Event(EventKind.QUIT))
+        running.join()
 
     def run_ui_holding(self, events: Sequence[Event]) -> None:
         """Runs a user interface through events, then holds the button down for HOLD and lets go."""
         held = queued([Event(EventKind.STATUS, STATUS), *events, Event(EventKind.BUTTON, True)])
-        running = threading.Thread(target=Ui(self.screen, self.capture).run, args=(held,))
+        running = threading.Thread(target=Ui(self.screen, self.capture, self.sync).run, args=(held,))
         running.start()
         time.sleep(HOLD + SETTLE)
         held.put(Event(EventKind.BUTTON, False))
@@ -131,16 +162,29 @@ class UiTest(unittest.TestCase):
         self.assertEqual(self.screen.showing, ("menu", "Contrast"))
 
     def test_keeps_focus_open_when_left_longer_than_the_menu_timeout(self) -> None:
-        events = queued([Event(EventKind.STATUS, STATUS), *open_menu(), *press()])  # Focus is the first item
-        running = threading.Thread(target=Ui(self.screen, self.capture).run, args=(events,))
-
         with mock.patch.object(ui, "MENU_TIMEOUT", SETTLE / 3):
-            running.start()
-            time.sleep(SETTLE)
-            events.put(Event(EventKind.QUIT))
-            running.join()
+            self.run_ui_settled([*open_menu(), *press()])  # Focus is the first item
 
         self.assertEqual(self.screen.showing, ("focus",))
+
+    def test_starts_uploading_when_continue_is_pressed_in_sync(self) -> None:
+        self.run_ui([*open_menu(), turn(TO_SYNC), *press(), turn(1), *press()])
+
+        self.assertTrue(self.sync.started)
+
+    def test_goes_back_to_the_main_menu_when_pressed_on_a_problem_in_sync(self) -> None:
+        self.sync.reported = SyncStatus(SyncPhase.NOT_READY, Problem.NO_WIFI, files=0, uploaded=0, rejected=0, progress=0.0)
+
+        self.run_ui_settled([*open_menu(), turn(TO_SYNC), *press(), *press()])
+
+        self.assertEqual(self.screen.showing, ("menu", "Sync"))
+
+    def test_keeps_showing_the_upload_when_holding_while_uploading(self) -> None:
+        self.sync.reported = SyncStatus(SyncPhase.UPLOADING, problem=None, files=3, uploaded=1, rejected=0, progress=0.4)
+
+        self.run_ui_holding([*open_menu(), turn(TO_SYNC), *press()])
+
+        self.assertEqual(self.screen.showing, ("message", "Syncing"))
 
 
 if __name__ == "__main__":

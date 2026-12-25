@@ -20,8 +20,11 @@ def main() -> None:
     # does, and with these at the top it took 6 s rather than 2 s to start on the Pi Zero.
     from .controls import Knob
     from .display import Display
+    from .google_photos import CREDENTIALS_PATH
     from .link import CaptureConnection
     from .screen import RED, Screen
+    from .storage import MEDIA_DIR
+    from .sync import Sync
     from .ui import Ui
 
     start_logging("ui")
@@ -39,7 +42,7 @@ def main() -> None:
             capture = CaptureConnection(events)
             knob = Knob(events)
             stack.callback(knob.close)
-            Ui(screen, capture).run(events)
+            Ui(screen, capture, Sync(MEDIA_DIR, CREDENTIALS_PATH)).run(events)
     except Exception:
         logger.exception("User interface failed")
         screen.show_message(["UI error", "restarting"], RED)
