@@ -62,14 +62,19 @@ for option in quiet cpufreq.default_governor=performance; do
 done
 # Services the camera doesn't use, which share the single core with it while it starts: avahi (raspberrypi.local),
 # Bluetooth, media keys, printing, NFS, the desktop's GL driver check and the Pi 4's EEPROM update.
-# keyboard-setup stays, for a keyboard on the console.
+# keyboard-setup stays, for a keyboard on the console. They are only kept from starting at boot: stopping avahi
+# while the system runs fails, as something asks for it again as soon as it stops.
+unused=()
 for unit in avahi-daemon.socket avahi-daemon.service bluetooth.service hciuart.service triggerhappy.socket \
     triggerhappy.service cups.socket cups.path cups.service cups-browsed.service nfs-client.target \
     gldriver-test.service rpi-eeprom-update.service; do
   if [[ $(systemctl is-enabled "$unit" 2>/dev/null) == enabled ]]; then
-    sudo systemctl disable --now "$unit"
+    unused+=("$unit")
   fi
 done
+if ((${#unused[@]})); then
+  sudo systemctl disable "${unused[@]}"
+fi
 if ! grep -q '^dtoverlay=disable-bt' /boot/config.txt; then
   printf '\n[all]\ndtoverlay=disable-bt\n' | sudo tee -a /boot/config.txt >/dev/null
 fi
