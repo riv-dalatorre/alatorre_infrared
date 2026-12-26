@@ -1,12 +1,13 @@
 """The HQ camera, kept open: preview frames, photos and H.264 video."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import io
 import time
 import warnings
 from fractions import Fraction
-from typing import Any, Callable, Tuple
+from typing import Any, Callable, Iterator, Tuple
 
 import numpy
 import picamera
@@ -87,23 +88,17 @@ class Camera:
 
         Blocks for the exposure and encoding. Photos are never zoomed, even while the zoom is on.
         """
-        zoom = self._zoom
-        if zoom != 1:
-            self.set_zoom(1)
-            time.sleep(_ZOOM_SETTLE)
         stream = io.BytesIO()
-        try:
-            self._picamera.capture(
-                stream,
-                format=self._settings.image_format,
-                use_video_port=self._settings.photo_size == PHOTO_3MP,
-                thumbnail=_THUMBNAIL,
-            )
-        except picamera.PiCameraError as error:
-            raise CameraError(str(error)) from error
-        finally:
-            if zoom != 1:
-                self.set_zoom(zoom)
+        with self._unzoomed():
+            try:
+                self._picamera.capture(
+                    stream,
+                    format=self._settings.image_format,
+                    use_video_port=self._settings.photo_size == PHOTO_3MP,
+                    thumbnail=_THUMBNAIL,
+                )
+            except picamera.PiCameraError as error:
+                raise CameraError(str(error)) from error
         return stream.getvalue()
 
     def start_recording(self, path: str) -> None:
@@ -150,6 +145,19 @@ class Camera:
     def close(self) -> None:
         """Closes the camera, stopping any recording."""
         self._picamera.close()
+
+    @contextlib.contextmanager
+    def _unzoomed(self) -> Iterator[None]:
+        """Shows the whole frame for the duration, then puts the zoom back."""
+        zoom = self._zoom
+        if zoom != 1:
+            self.set_zoom(1)
+            time.sleep(_ZOOM_SETTLE)
+        try:
+            yield
+        finally:
+            if zoom != 1:
+                self.set_zoom(zoom)
 
     def _open(self) -> None:
         if self._settings.mode == PHOTO:

@@ -6,7 +6,7 @@ import logging
 import queue
 import subprocess
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .camera import Camera, CameraError
 from .events import Event, EventKind
@@ -140,24 +140,29 @@ class CaptureService:
 
     def _capture_photo(self) -> Optional[str]:
         settings = self._camera.settings
-        if settings.shutter_us >= LONG_EXPOSURE_US:
-            self._exposing_since = time.monotonic()
-            self._publish_status()
         try:
-            data = self._camera.capture_photo()
+            data = self._expose(self._camera.capture_photo)
         except CameraError as error:
             logger.error("Photo failed: %s", error)
             self._show_notice("Photo err", NOTICE_TIME)
             self._photo_failed_at = time.monotonic()
             return None
-        finally:
-            self._exposing_since = None
         self._notice_until = 0.0
         path = self._store.new_path(_EXTENSIONS[settings.image_format])
         self._store.save(path, data)
         self._last_capture = media_name(path)
         logger.info("Photo %s", path)
         return path
+
+    def _expose(self, capture: Callable[[], bytes]) -> bytes:
+        """Returns what capture takes, reporting a long exposure while it takes it; raises what capture raises."""
+        if self._camera.settings.shutter_us >= LONG_EXPOSURE_US:
+            self._exposing_since = time.monotonic()
+            self._publish_status()
+        try:
+            return capture()
+        finally:
+            self._exposing_since = None
 
     def _start_recording(self) -> Optional[str]:
         path = self._store.new_path("mp4")
