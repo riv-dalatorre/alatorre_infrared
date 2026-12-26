@@ -12,6 +12,7 @@ from infrared_camera.google_photos import Problem
 from infrared_camera.link import CaptureStatus, Command
 from infrared_camera.settings import TIMELAPSE, Settings
 from infrared_camera.sync import SyncPhase, SyncStatus
+from infrared_camera.wifi import Network, WifiPhase, WifiStatus
 
 if importlib.util.find_spec("RPi") is None:
     raise unittest.SkipTest("needs RPi.GPIO, which only the Pi has")
@@ -29,9 +30,14 @@ SETTLE = 0.3  # s past a hold or timeout before the user interface is checked
 # Turns from the main menu's first item, Focus, to two of its items; and from the settings' first item, Mode, to two of its.
 TO_SETTINGS = 2
 TO_SYNC = 3
+TO_WIFI = 4
 TO_CONTRAST = 3
 TO_INTERVAL = 4  # in timelapse mode, where it follows Contrast
 TO_DELETE_ALL = -2  # back past Back, the last item
+HOTSPOT = Network("Hotspot", -50, secured=True, saved=False)
+HOME = Network("Home", -60, secured=True, saved=True)
+TO_HOME = 1  # in the Wi-Fi list, from Hotspot
+TO_FORGET = 2  # in a saved network's options, from Back past Connect
 
 
 def press() -> List[Event]:
@@ -40,6 +46,17 @@ def press() -> List[Event]:
 
 def turn(detents: int) -> Event:
     return Event(EventKind.TURN, detents)
+
+
+def held_turn(detents: int) -> List[Event]:
+    return [Event(EventKind.BUTTON, True), turn(detents), Event(EventKind.BUTTON, False)]
+
+
+# Types TYPED_PASSPHRASE on a new passphrase, which starts on "a" in abc, and leaves ABC chosen.
+TYPED_PASSPHRASE = "abz09AAA"
+TYPING_IT = [*press(), turn(1), *press(), turn(-2), *press(), *held_turn(2), *press(), turn(-1), *press(),
+             *held_turn(-1), *press(), *press(), *press()]
+TO_FINISHING = -2  # held, from ABC back past abc to OK
 
 
 def open_menu() -> List[Event]:
@@ -80,6 +97,12 @@ class FakeScreen:
         if icon != "power":  # the camera stopping, as every run ends
             self.showing = ("message", lines[0])
 
+    def show_networks(self, view: Any) -> None:
+        self.showing = ("networks", view.rows[round(view.position)].name)
+
+    def show_text_entry(self, view: Any) -> None:
+        self.showing = ("text entry", view.text)
+
 
 class FakeCapture:
     """Stands in for the link to the capture service, logging the commands sent."""
@@ -108,23 +131,46 @@ class FakeSync:
         return self.reported
 
 
+class FakeWifi:
+    """Stands in for Wifi with HOTSPOT and HOME in range, noting what it was asked to do; connecting fails."""
+
+    def __init__(self) -> None:
+        self.reported = WifiStatus(WifiPhase.IDLE, connected="", address="", networks=(HOTSPOT, HOME))
+        self.asked: List[Tuple[str, ...]] = []
+
+    def scan(self) -> None:
+        pass
+
+    def connect(self, network: Network, passphrase: str = "") -> None:
+        self.asked.append(("connect", network.ssid, passphrase))
+        self.reported = dataclasses.replace(self.reported, phase=WifiPhase.FAILED)
+
+    def forget(self, network: Network) -> None:
+        self.asked.append(("forget", network.ssid))
+
+    def status(self) -> WifiStatus:
+        return self.reported
+
+
 class UiTest(unittest.TestCase):
     def setUp(self) -> None:
         self.screen = FakeScreen()
         self.capture = FakeCapture()
         self.sync = FakeSync()
+        self.wifi = FakeWifi()
         hold_patch = mock.patch.object(ui, "HOLD_TO_GO_BACK", HOLD)
         hold_patch.start()
         self.addCleanup(hold_patch.stop)
 
     def run_ui(self, events: Sequence[Event]) -> None:
         """Runs a user interface through events after the capture service's status, then quits."""
-        Ui(self.screen, self.capture, self.sync).run(queued([Event(EventKind.STATUS, STATUS), *events, Event(EventKind.QUIT)]))
+        Ui(self.screen, self.capture, self.sync, self.wifi).run(
+            queued([Event(EventKind.STATUS, STATUS), *events, Event(EventKind.QUIT)]))
 
     def run_ui_settled(self, events: Sequence[Event]) -> None:
         """Runs a user interface through events, then quits once SETTLE has let it finish moving."""
         pending = queued([Event(EventKind.STATUS, STATUS), *events])
-        running = threading.Thread(target=Ui(self.screen, self.capture, self.sync).run, args=(pending,))
+        running = threading.Thread(target=Ui(self.screen, self.capture, self.sync, self.wifi).run, args=(pending,))
         running.start()
         time.sleep(SETTLE)
         pending.put(Event(EventKind.QUIT))
@@ -133,7 +179,7 @@ class UiTest(unittest.TestCase):
     def run_ui_holding(self, events: Sequence[Event]) -> None:
         """Runs a user interface through events, then holds the button down for HOLD and lets go."""
         held = queued([Event(EventKind.STATUS, STATUS), *events, Event(EventKind.BUTTON, True)])
-        running = threading.Thread(target=Ui(self.screen, self.capture, self.sync).run, args=(held,))
+        running = threading.Thread(target=Ui(self.screen, self.capture, self.sync, self.wifi).run, args=(held,))
         running.start()
         time.sleep(HOLD + SETTLE)
         held.put(Event(EventKind.BUTTON, False))
@@ -205,6 +251,27 @@ class UiTest(unittest.TestCase):
                              turn(TO_INTERVAL)])
 
         self.assertEqual(self.screen.showing, ("menu", "Interval"))
+
+    def test_connects_with_the_passphrase_typed_when_connect_is_pressed(self) -> None:
+        self.run_ui([*open_menu(), turn(TO_WIFI), *press(), *press(), *TYPING_IT, *held_turn(TO_FINISHING), *press()])
+
+        self.assertEqual(self.wifi.asked[-1], ("connect", HOTSPOT.ssid, TYPED_PASSPHRASE))
+
+    def test_deletes_the_last_character_typed_when_holding_while_typing(self) -> None:
+        self.run_ui_holding([*open_menu(), turn(TO_WIFI), *press(), *press(), *press(), turn(1), *press()])
+
+        self.assertEqual(self.screen.showing, ("text entry", "a"))
+
+    def test_brings_the_passphrase_back_when_connecting_with_it_fails(self) -> None:
+        self.run_ui_settled([*open_menu(), turn(TO_WIFI), *press(), *press(), *TYPING_IT, *held_turn(TO_FINISHING),
+                             *press()])
+
+        self.assertEqual(self.screen.showing, ("text entry", TYPED_PASSPHRASE))
+
+    def test_forgets_a_saved_network_when_forget_is_pressed(self) -> None:
+        self.run_ui([*open_menu(), turn(TO_WIFI), *press(), turn(TO_HOME), *press(), turn(TO_FORGET), *press()])
+
+        self.assertEqual(self.wifi.asked[-1], ("forget", HOME.ssid))
 
 
 if __name__ == "__main__":

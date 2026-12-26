@@ -225,6 +225,24 @@ def _sync(pen: _Pen) -> None:
     pen.line([(9.2, 12.8), (12.5, 9.5), (15.8, 12.8)], 2, ink=0)
 
 
+def _wifi(pen: _Pen) -> None:
+    """Three arcs fanning up from a dot."""
+    for radius in (15, 10, 5):
+        pen.arc((12 - radius, 20 - radius, 12 + radius, 20 + radius), 225, 315, 2.4)
+    pen.circle((12, 19.5), 2)
+
+
+def _lock(pen: _Pen) -> None:
+    pen.arc((7, 3, 17, 13), 180, 360, 2.4)
+    pen.line([(8.2, 8), (8.2, 11)], 2.4)
+    pen.line([(15.8, 8), (15.8, 11)], 2.4)
+    pen.rectangle((4.5, 10.5, 19.5, 21.5), radius=2)
+
+
+def _tick(pen: _Pen) -> None:
+    pen.line([(4.5, 12.5), (9.5, 17.5), (19.5, 6.5)], 3)
+
+
 def _focus(pen: _Pen) -> None:
     pen.ring((10, 10), 7, 2)
     pen.line([(15.2, 15.2), (20.5, 20.5)], 3)
@@ -322,6 +340,9 @@ _DRAWINGS: Dict[str, Callable[[_Pen], None]] = {
     "contrast": _contrast,
     "settings": _settings,
     "sync": _sync,
+    "wifi": _wifi,
+    "lock": _lock,
+    "tick": _tick,
     "focus": _focus,
     "power": _power,
     "exit": _exit,

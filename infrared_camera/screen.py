@@ -1,4 +1,5 @@
-"""What the screen shows: viewfinder, menu, setting editor, focus aid, playback and messages."""
+"""What the screen shows: viewfinder, menu, setting editor, focus aid, playback, Wi-Fi networks, text entry and
+messages."""
 from __future__ import annotations
 
 import dataclasses
@@ -52,6 +53,9 @@ class _WheelLayout:
 
 _EDITOR_WHEEL = _WheelLayout((22, 16, 138, _HEIGHT), 21, BLACK)
 _PREVIEW_WHEEL = _WheelLayout((_PANEL_LEFT + 2, 13, _WIDTH - 2, 55), 14, PANEL)  # in the panel beside the preview
+_NETWORKS_WHEEL = _WheelLayout((4, 23, 140, 73), 16, BLACK)  # three whole rows, none cut in half at rest
+_CHARACTER_SPACING = 19  # px between characters on the text entry's wheel
+_SPACE = "\u2423"  # how a space shows while typing: an open box
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -129,6 +133,43 @@ class PlaybackView:
     spinner_step: int = 0
     hold: float = 0.0
     gesture: float = 0.0  # progress of the turn with the button held that deletes, 0 to 1
+
+
+@dataclasses.dataclass(frozen=True)
+class NetworkRow:
+    name: str
+    bars: int  # signal strength, 0 to 4; 0 when out of range
+    secured: bool  # needs a passphrase
+    saved: bool
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class NetworksView:
+    """Wi-Fi networks on a wheel, under the one the camera is on."""
+
+    title: str  # the network the camera is on, or that it is on none
+    connected: bool  # title names a network
+    rows: Sequence[NetworkRow]  # at least one
+    position: float  # index of the row at the centre, fractional while the wheel turns
+    spinner_step: Optional[int]  # shows a spinner beside the title while the networks are updating; None for none
+    hold: float
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class TextEntryView:
+    """Text being typed with the knob, a character at a time from a wheel of characters in groups."""
+
+    title: str  # what the text is for
+    icon: str
+    notice: str  # shown in red in place of the title, such as why the text didn't work; "" for none
+    text: str
+    characters: str  # the chosen group's, on a wheel that wraps round; "" while finishing is chosen
+    position: float  # index into characters at the centre, unwrapped, and fractional while the wheel turns
+    groups: Sequence[str]  # names of the groups, the last of them finishing
+    group: int  # index of the chosen group
+    finish: str  # what finishing does, shown in place of the characters while it is chosen
+    can_finish: bool  # finishing shows dim while False
+    hold: float
 
 
 class Screen:
@@ -291,6 +332,50 @@ class Screen:
             image.paste(ACCENT, (left, y + 2, left + round((right - left) * progress), y + 5))
         self._display.show(image)
 
+    def show_networks(self, view: NetworksView) -> None:
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        left, _, right, _ = _NETWORKS_WHEEL.box
+        text_height = self._text("0", "body").size[1]
+
+        def draw_network(index: int, centre_y: float, colour: Colour) -> None:
+            row = view.rows[index]
+            marks_left = self._draw_network_marks(image, row, (right - 4, round(centre_y)), colour)
+            name = self._fitted(row.name, "body", marks_left - 4 - (left + 5))
+            self._draw_text(image, name, "body", (left + 5, round(centre_y - text_height / 2 - 1)), colour)
+
+        self._draw_wheel(image, _NETWORKS_WHEEL, len(view.rows), view.position, ACCENT, draw_network)
+        title_colour = WHITE if view.connected else GREY
+        self._paste_icon(image, "wifi", 12, (9, 7), title_colour)
+        self._draw_text(image, self._fitted(view.title, "label", _WIDTH - 36), "label", (18, 1), title_colour)
+        if view.spinner_step is not None:
+            corner = (_WIDTH - 14, 1)
+            self._paste_mask(image, icons.rounded_rectangle(12, 12, 6, line=2), corner, DIM)
+            self._paste_mask(image, icons.spinner(12, view.spinner_step), corner, ACCENT)
+        _draw_hold(image, view.hold)
+        self._display.show(image)
+
+    def show_text_entry(self, view: TextEntryView) -> None:
+        image = Image.new("RGB", (_WIDTH, _HEIGHT))
+        heading_colour = RED if view.notice else WHITE
+        self._paste_icon(image, view.icon, 14, (11, 9), RED if view.notice else ACCENT)
+        self._draw_text(image, self._fitted(view.notice or view.title, "label", _WIDTH - 26), "label", (22, 2),
+                        heading_colour)
+        self._draw_typed(image, view.text)
+        if view.characters:
+            self._draw_characters(image, view.characters, view.position)
+        else:
+            self._draw_finish(image, view.finish, view.can_finish)
+        slot = _WIDTH // len(view.groups)
+        for index, name in enumerate(view.groups):
+            centre_x = slot * index + slot // 2
+            colour = ACCENT if index == view.group else GREY
+            if index == view.group:
+                self._paste_mask(image, icons.rounded_rectangle(slot - 4, 13, 4, line=1), (centre_x - slot // 2 + 2, 62),
+                                 ACCENT)
+            self._draw_text(image, name, "body", (centre_x, 63), colour, "centre")
+        _draw_hold(image, view.hold)
+        self._display.show(image)
+
     def show_splash(self) -> None:
         image = Image.new("RGB", (_WIDTH, _HEIGHT))
         self._draw_text(image, "AIR", "logo", (_WIDTH // 2, 12), ACCENT, "centre")
@@ -412,6 +497,70 @@ class Screen:
             down_colour = GREY if nearest < count - 1 else DIM
             self._paste_icon(image, "up", 12, (arrows_x, middle - 12), up_colour)
             self._paste_icon(image, "down", 12, (arrows_x, middle + 12), down_colour)
+
+    def _draw_network_marks(self, image: Image.Image, row: NetworkRow, right_middle: Tuple[int, int],
+                            colour: Colour) -> int:
+        """Draws row's signal bars with their right edge and middle at right_middle, and before them a tick if it is
+        saved or else a lock if it is secured; returns the left edge of what it drew."""
+        right, middle = right_middle
+        left = right - 11
+        for bar in range(4):
+            x = left + 3 * bar
+            image.paste(colour if bar < row.bars else DIM, (x, middle + 1 - 2 * bar, x + 2, middle + 5))
+        mark = "tick" if row.saved else "lock" if row.secured else ""
+        if mark:
+            left -= 13
+            self._paste_icon(image, mark, 10, (left + 5, middle), colour)
+        return left
+
+    def _draw_typed(self, image: Image.Image, text: str) -> None:
+        """Draws the text typed so far, its end if it is too long, followed by a cursor, on a rule."""
+        shown = self._fitted_end(text.replace(" ", _SPACE), "label", _WIDTH - 20)
+        width = self._draw_text(image, shown, "label", (6, 18), WHITE) if shown else 0
+        image.paste(ACCENT, (7 + width, 29, 13 + width, 31))
+        image.paste(RULE, (4, 33, _WIDTH - 4, 34))
+
+    def _draw_characters(self, image: Image.Image, characters: str, position: float) -> None:
+        """Draws characters on a wheel that turns sideways and wraps round, marking the one at position."""
+        centre_x, centre_y = _WIDTH // 2, 47
+        corner = (centre_x - 11, centre_y - 11)
+        self._paste_mask(image, icons.rounded_rectangle(22, 22, 5), corner, _scale(ACCENT, 0.28))
+        self._paste_mask(image, icons.rounded_rectangle(22, 22, 5, line=1), corner, ACCENT)
+        text_height = self._text("0", "value").size[1]
+        first = math.floor(position) - 5
+        for index in range(first, first + 11):
+            offset = index - position
+            character = characters[index % len(characters)]
+            self._draw_text(image, _SPACE if character == " " else character, "value",
+                            (round(centre_x + offset * _CHARACTER_SPACING), centre_y - text_height // 2 - 1),
+                            _wheel_colour(ACCENT, abs(offset)), "centre")
+
+    def _draw_finish(self, image: Image.Image, label: str, enabled: bool) -> None:
+        """Draws what finishing does where the characters' wheel goes, dim unless enabled."""
+        colour = ACCENT if enabled else DIM
+        width = self._text(label, "value").size[0] + 16
+        corner = ((_WIDTH - width) // 2, 36)
+        self._paste_mask(image, icons.rounded_rectangle(width, 22, 5), corner, _scale(colour, 0.28))
+        self._paste_mask(image, icons.rounded_rectangle(width, 22, 5, line=1), corner, colour)
+        self._draw_text(image, label, "value", (_WIDTH // 2, 38), colour if enabled else GREY, "centre")
+
+    def _fitted(self, text: str, font: str, width: int) -> str:
+        """Returns text, or as much of its start as fits in width followed by an ellipsis."""
+        measure = self._fonts[font].getsize
+        if measure(text)[0] <= width:
+            return text
+        while text and measure(text + "\u2026")[0] > width:
+            text = text[:-1]
+        return text + "\u2026"
+
+    def _fitted_end(self, text: str, font: str, width: int) -> str:
+        """Returns text, or an ellipsis followed by as much of its end as fits in width."""
+        measure = self._fonts[font].getsize
+        if measure(text)[0] <= width:
+            return text
+        while text and measure("\u2026" + text)[0] > width:
+            text = text[1:]
+        return "\u2026" + text
 
     def _draw_histogram(self, image: Image.Image, frame: numpy.ndarray, box: Tuple[int, int, int, int]) -> None:
         """Draws the preview's brightness histogram; the brightest bin shows red when highlights clip."""

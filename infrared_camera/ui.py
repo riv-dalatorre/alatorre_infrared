@@ -21,6 +21,8 @@ from .screen import ACCENT, GREEN, RED, TOAST_TIME, Colour, EditorView, MenuEntr
 from .settings import AUTO, PHOTO, TIMELAPSE, TIMELAPSE_SIZE, VIDEO, VIDEO_FPS, Settings
 from .storage import MEDIA_DIR, media_name
 from .sync import Sync, SyncPhase, SyncStatus
+from .wifi import Wifi
+from .wifi_menu import WifiMenu
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,7 @@ GESTURE_DETENTS = 5
 HOLD_TO_GO_BACK = 1.0  # s
 MENU_TIMEOUT = 20.0  # s without input before the menu closes
 FOCUS_TIMEOUT = 60.0  # s; MENU_TIMEOUT for Focus, as fine-tuning the focus often takes longer
+TYPING_TIMEOUT = 60.0  # s; MENU_TIMEOUT while typing, as choosing characters one by one takes longer
 ANIMATION_INTERVAL = 1 / 30  # s between frames while something moves; the panel takes ~36 ms a full frame
 TICK_INTERVAL = 0.1  # s between frames while a clock or spinner shows
 IDLE_INTERVAL = 0.5  # s between frames otherwise
@@ -48,6 +51,7 @@ class _View(enum.Enum):
     PLAYBACK = enum.auto()  # photos and videos taken
     DELETE = enum.auto()  # asks whether to delete the file playback shows
     SYNC = enum.auto()  # checks whether Sync can upload, asks whether to, and shows the upload and its result
+    WIFI = enum.auto()  # networks to join or forget, and typing a new one's passphrase
 
 
 class _Menu(enum.Enum):
@@ -110,6 +114,7 @@ _FOCUS = _Action("Focus", "focus")
 _PLAYBACK = _Action("Playback", "play")
 _SETTINGS = _Action("Settings", "settings")
 _SYNC = _Action("Sync", "sync")
+_WIFI = _Action("Wi-Fi", "wifi")
 _POWER_OFF = _Action("Power off", "power")
 _EXIT = _Action("Exit", "exit")
 _DELETE_ALL = _Action("Delete all", "trash")
@@ -121,7 +126,7 @@ _MenuItem = Union[_Choice, _Action]
 _SYNC_PROBLEMS = {
     Problem.NOT_SET_UP: ("Not set up", "Set up Google Photos: README"),
     Problem.SETUP_INVALID: ("Setup invalid", "Check the setup: README"),
-    Problem.NO_WIFI: ("No Wi-Fi", "Join a known network"),
+    Problem.NO_WIFI: ("No Wi-Fi", "Join a network in Wi-Fi"),
     Problem.OFFLINE: ("Can't reach Google", "Check the internet"),
     Problem.ACCESS_EXPIRED: ("Access expired", "Authorize again: README"),
     Problem.REFUSED: ("Google refused", "Try later; see logs/ui.log"),
@@ -139,16 +144,17 @@ class Ui:
     from the main menu or Focus to the viewfinder. Playback, from the menu, browses the photos and videos
     taken; holding there goes back a step too, and holding, turning and letting go asks whether to
     delete the file shown. Sync, from the menu, uploads to Google Photos what it hasn't before; while it
-    uploads, the knob does nothing.
+    uploads, the knob does nothing. Wi-Fi, from the menu, joins and forgets networks, as WifiMenu describes.
 
     Input redraws the screen at once. Settings show their new value as soon as they are chosen,
     before the capture service confirms it.
     """
 
-    def __init__(self, screen: Screen, capture: CaptureConnection, sync: Sync) -> None:
+    def __init__(self, screen: Screen, capture: CaptureConnection, sync: Sync, wifi: Wifi) -> None:
         self._screen = screen
         self._capture = capture
         self._sync = sync
+        self._wifi_menu = WifiMenu(wifi)
         self._sync_continue = False  # Continue, not Back, is chosen on Sync's wheel
         self._status: Optional[CaptureStatus] = None  # None until the capture service reports
         self._requested: Optional[Settings] = None  # sent to the capture service but not yet confirmed
@@ -260,8 +266,10 @@ class Ui:
             return  # its press was ignored, or outlived the menu it was made in
         if self._view is _View.VIEWFINDER:
             self._release_in_viewfinder(now)
-        elif self._press_turns:  # turned in playback; a shorter turn is a delete given up on
-            if self._press_turns >= GESTURE_DETENTS and self._playback.selected() is not None:
+        elif self._press_turns:
+            # Turned while held: Wi-Fi acted on it as it turned, and in playback a shorter turn is a delete given up on.
+            if (self._view is _View.PLAYBACK and self._press_turns >= GESTURE_DETENTS
+                    and self._playback.selected() is not None):
                 self._open_delete()
         elif now - press_time < HOLD_TO_GO_BACK:
             self._select(now)
@@ -274,7 +282,10 @@ class Ui:
         elif self._view is _View.EDIT:
             self._view = _View.MENU
         elif self._view is _View.SYNC:
-            self._close_sync()
+            self._close_to_menu()
+        elif self._view is _View.WIFI:
+            if not self._wifi_menu.back():
+                self._close_to_menu()
         elif self._view is _View.MENU and self._menu is _Menu.SETTINGS:
             self._open_menu(_Menu.MAIN, now)
         else:
@@ -308,6 +319,12 @@ class Ui:
             self._playback.turn(detents, now)
         elif self._view is _View.SYNC:
             self._sync_continue = detents > 0
+        elif self._view is _View.WIFI:
+            if self._press_time is None:
+                self._wifi_menu.turn(detents, now)
+            else:
+                self._press_turns += abs(detents)  # so that the release neither presses nor goes back
+                self._wifi_menu.turn_held(detents, now)
         else:
             zoom_index = max(0, min(len(FOCUS_ZOOMS) - 1, self._zoom_index + detents))
             if zoom_index != self._zoom_index:
@@ -347,7 +364,9 @@ class Ui:
                 logger.info("Sync started, %d files", status.files)
                 self._sync.start()
             else:
-                self._close_sync()
+                self._close_to_menu()
+        elif self._view is _View.WIFI:
+            self._wifi_menu.press()
         elif self._view is _View.EDIT:
             if item is _POWER_OFF and self._confirmed:
                 logger.info("Power off chosen")
@@ -376,6 +395,10 @@ class Ui:
             self._sync_continue = False
             self._wheel.jump(0)
             self._view = _View.SYNC
+        elif item is _WIFI:
+            self._capture.send(Command.STOP_PREVIEW)  # Wi-Fi shows none
+            self._wifi_menu.open()
+            self._view = _View.WIFI
         elif item is _BACK:
             self._open_menu(_Menu.MAIN, now)
         elif item is _EXIT:
@@ -416,14 +439,14 @@ class Ui:
         elif self._view in (_View.PLAYBACK, _View.DELETE):
             self._playback.close()
             self._capture.send(Command.START_PREVIEW)
-        elif self._view is _View.SYNC:
+        elif self._view in (_View.SYNC, _View.WIFI):
             self._capture.send(Command.START_PREVIEW)
         self._view = _View.VIEWFINDER
         self._press_time = None  # a press held through a timeout must not work the shutter on release
 
-    def _close_sync(self) -> None:
-        """Goes back from Sync to the main menu."""
-        logger.info("Sync closed")
+    def _close_to_menu(self) -> None:
+        """Goes back from Sync or Wi-Fi to the main menu."""
+        logger.info("Back to the main menu from %s", self._view.name.lower())
         self._capture.send(Command.START_PREVIEW)
         self._view = _View.MENU
 
@@ -437,7 +460,7 @@ class Ui:
     def _menu_items(self) -> List[_MenuItem]:
         """The open menu's items."""
         if self._menu is _Menu.MAIN:
-            return [_FOCUS, _PLAYBACK, _SETTINGS, _SYNC, _POWER_OFF, _EXIT]
+            return [_FOCUS, _PLAYBACK, _SETTINGS, _SYNC, _WIFI, _POWER_OFF, _EXIT]
         items: List[_MenuItem] = [_MODE, _ISO, _SHUTTER, _CONTRAST]
         mode = self._settings().mode
         if mode == PHOTO:
@@ -471,13 +494,16 @@ class Ui:
     def _frame_interval(self, now: float) -> float:
         """How soon the screen next changes when nothing happens."""
         playback = self._view is _View.PLAYBACK
+        wifi = self._view is _View.WIFI
         moving = (self._menu_scroll().moving(now) or self._menu_reveal.moving(now) or self._wheel.moving(now)
-                  or now - self._capture_time < TOAST_TIME or (playback and self._playback.moving(now)))
+                  or now - self._capture_time < TOAST_TIME or (playback and self._playback.moving(now))
+                  or (wifi and self._wifi_menu.moving(now)))
         holding = self._press_time is not None and self._view is not _View.VIEWFINDER
         if moving or holding:
             return ANIMATION_INTERVAL
         status = self._status
-        checking = self._view is _View.SYNC and self._sync.status().phase in (SyncPhase.IDLE, SyncPhase.CHECKING)
+        checking = ((self._view is _View.SYNC and self._sync.status().phase in (SyncPhase.IDLE, SyncPhase.CHECKING))
+                    or (wifi and self._wifi_menu.waiting))
         if (status is None or status.recording_since is not None or status.exposing_since is not None
                 or (playback and self._playback.loading()) or checking):
             return TICK_INTERVAL
@@ -493,7 +519,15 @@ class Ui:
             return now - max(self._last_input, self._playback.finished_at) > MENU_TIMEOUT
         if self._view is _View.SYNC and self._sync.status().phase in (SyncPhase.UPLOADING, SyncPhase.FINISHED):
             return False  # an upload can't be left, and its result waits to be seen
-        return now - self._last_input > (FOCUS_TIMEOUT if self._view is _View.FOCUS else MENU_TIMEOUT)
+        if self._view is _View.WIFI and self._wifi_menu.waiting:
+            return False  # connecting can't be left, and scanning ends soon
+        if self._view is _View.FOCUS:
+            timeout = FOCUS_TIMEOUT
+        elif self._view is _View.WIFI and self._wifi_menu.typing:
+            timeout = TYPING_TIMEOUT
+        else:
+            timeout = MENU_TIMEOUT
+        return now - self._last_input > timeout
 
     def _render_when_due(self) -> None:
         now = time.monotonic()
@@ -518,6 +552,8 @@ class Ui:
             self._screen.show_editor(self._delete_view(now))
         elif self._view is _View.SYNC:
             self._show_sync(now)
+        elif self._view is _View.WIFI:
+            self._wifi_menu.show(self._screen, now, self._hold(now))
         else:
             zoom = FOCUS_ZOOMS[self._zoom_index]
             self._screen.show_focus(self._frame, "%dx" % zoom, self._zoom_index, len(FOCUS_ZOOMS), self._hold(now))
@@ -616,7 +652,7 @@ class Ui:
             self._screen.show_message(lines, colour, icon="sync")
 
     def _hold(self, now: float) -> float:
-        """Progress of the current press towards HOLD_TO_GO_BACK, from 0 to 1; turning in playback stops it."""
+        """Progress of the current press towards HOLD_TO_GO_BACK, from 0 to 1; turning while held stops it."""
         if self._press_time is None or self._press_turns:
             return 0.0
         return min(1.0, (now - self._press_time) / HOLD_TO_GO_BACK)

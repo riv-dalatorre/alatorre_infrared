@@ -35,7 +35,7 @@ To update: `git pull && ./setup.sh`.
 | In the menu: press | Open or edit the item; press again to finish editing |
 | In the menu: hold 1 s and release | Go back: from editing to the list, from Settings to the main menu, from the main menu to the viewfinder |
 
-The main menu has Focus, Playback, Settings, Sync, Power off and Exit. Settings has Mode, ISO, Shutter,
+The main menu has Focus, Playback, Settings, Sync, Wi-Fi, Power off and Exit. Settings has Mode, ISO, Shutter,
 Contrast, Format and Photo size (photo mode only), Interval (timelapse mode only), IR balance, Delete
 all and Back.
 
@@ -79,6 +79,30 @@ converts with `ffmpeg -r 30 -i AIR0001.h264 -c copy AIR0001.mp4`.
 
 Settings persist in `~/.config/infrared-camera/settings.json`.
 
+## Wi-Fi
+
+**Wi-Fi** (in the menu) lists the networks in range, strongest first, then the saved ones out of
+range. A tick marks a saved network and a lock one that needs a passphrase. Hidden, enterprise and
+WPA3-only networks aren't listed. Hold 1 s and release to go back to the menu.
+
+| Pressing | Does |
+| --- | --- |
+| A saved network | Offers Connect (if in range and not the current one) and Forget |
+| An open network | Connects |
+| A new secured network | Asks for its passphrase |
+
+| Typing a passphrase | |
+| --- | --- |
+| Turn | Choose a character |
+| Hold and turn | Choose abc, ABC, 123, symbols (space first) or OK |
+| Press | Type the character; on OK, connect (8 to 63 characters) |
+| Hold 1 s and release | Delete the last character; with none, back to the list |
+
+Connecting takes up to 30 s, during which the camera is off its current network; if it fails, the
+camera goes back to that network. A new network is saved only once the camera has an address on it.
+A passphrase that fails comes back, under "Couldn't connect", to correct: the camera's Wi-Fi can't
+tell a wrong passphrase from other failures. Typing closes after 60 s without input.
+
 ## Google Photos sync
 
 **Sync** (in the menu) uploads the photos and videos it hasn't uploaded before to a Google Photos
@@ -98,8 +122,8 @@ Setting it up takes three steps, each done once.
 
 ### 1. Wi-Fi
 
-The camera joins any network it knows. To add one, such as a phone's hotspot: `sudo raspi-config`,
-then System Options, Wireless LAN.
+The camera joins any network it knows. To add one, such as a phone's hotspot, use Wi-Fi in the menu,
+or `sudo raspi-config`, then System Options, Wireless LAN.
 
 ### 2. A Google Cloud project
 

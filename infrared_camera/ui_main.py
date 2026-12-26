@@ -26,6 +26,7 @@ def main() -> None:
     from .storage import MEDIA_DIR
     from .sync import Sync
     from .ui import Ui
+    from .wifi import Wifi
 
     start_logging("ui")
     events: "queue.SimpleQueue[Event]" = queue.SimpleQueue()
@@ -42,7 +43,7 @@ def main() -> None:
             capture = CaptureConnection(events)
             knob = Knob(events)
             stack.callback(knob.close)
-            Ui(screen, capture, Sync(MEDIA_DIR, CREDENTIALS_PATH)).run(events)
+            Ui(screen, capture, Sync(MEDIA_DIR, CREDENTIALS_PATH), Wifi()).run(events)
     except Exception:
         logger.exception("User interface failed")
         screen.show_message(["UI error", "restarting"], RED)
