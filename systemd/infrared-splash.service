@@ -1,0 +1,19 @@
+[Unit]
+Description=Infrared camera boot splash
+# Started with the first units at boot, rather than after the system is up as the camera's services are.
+DefaultDependencies=no
+# The user interface sets the panel up again for itself.
+Before=infrared-ui.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO_DIR@
+# The SPI driver, so the panel's device is there now rather than when udev gets round to loading it.
+ExecStartPre=/sbin/modprobe -a spi_bcm2835 spidev
+# -S skips Python's site setup, halving its start on the Pi Zero, so the system's packages are added back by hand.
+# -B: running as root, it must not leave root-owned bytecode in the checkout.
+Environment=PYTHONPATH=/usr/lib/python3/dist-packages
+ExecStart=/usr/bin/python3 -B -S -m infrared_camera.boot_splash show
+
+[Install]
+WantedBy=sysinit.target

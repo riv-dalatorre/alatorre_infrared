@@ -19,8 +19,12 @@ cd alatorre_infrared
 ```
 
 `setup.sh` installs the dependencies, enables the camera and SPI, sets the GPU memory to 256 MB,
-boots to the console, removes the old `launcher.sh` crontab line and installs both services. It
-says when a reboot is needed.
+boots to the console, removes the old `launcher.sh` crontab line and installs both services and a
+boot splash. It says when a reboot is needed.
+
+To boot faster, it also turns off what the camera doesn't use: Bluetooth, avahi (the
+`raspberrypi.local` name), media keys, printing, NFS and the check of `/boot` at each boot. To have
+`raspberrypi.local` back: `sudo systemctl enable --now avahi-daemon`.
 
 To update: `git pull && ./setup.sh`.
 

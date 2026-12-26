@@ -53,6 +53,31 @@ if [[ $(sudo raspi-config nonint get_boot_cli) != 0 ]]; then
   reboot_needed=true
 fi
 
+# Booting faster, from the next boot. The kernel otherwise boots at 700 MHz until raspi-config's service switches
+# to the ondemand governor, 30 s in; and printing to the console slows it.
+for option in quiet cpufreq.default_governor=performance; do
+  if ! grep -qw -- "$option" /boot/cmdline.txt; then
+    sudo sed -i "1 s/\$/ $option/" /boot/cmdline.txt
+  fi
+done
+# Services the camera doesn't use, which share the single core with it while it starts: avahi (raspberrypi.local),
+# Bluetooth, media keys, printing, NFS, the desktop's GL driver check and the Pi 4's EEPROM update.
+# keyboard-setup stays, for a keyboard on the console.
+for unit in avahi-daemon.socket avahi-daemon.service bluetooth.service hciuart.service triggerhappy.socket \
+    triggerhappy.service cups.socket cups.path cups.service cups-browsed.service nfs-client.target \
+    gldriver-test.service rpi-eeprom-update.service; do
+  if [[ $(systemctl is-enabled "$unit" 2>/dev/null) == enabled ]]; then
+    sudo systemctl disable --now "$unit"
+  fi
+done
+if ! grep -q '^dtoverlay=disable-bt' /boot/config.txt; then
+  printf '\n[all]\ndtoverlay=disable-bt\n' | sudo tee -a /boot/config.txt >/dev/null
+fi
+# /boot changes only with system updates, and checking it took 2.6 s of every boot before the camera could start.
+if grep -qE '^\S+\s+/boot\s+vfat\s+\S+\s+\S+\s+2$' /etc/fstab; then
+  sudo sed -i -E 's#^(\S+\s+/boot\s+vfat\s+\S+\s+\S+\s+)2$#\10#' /etc/fstab
+fi
+
 # The previous software started from root's crontab and would fight over the camera.
 if sudo crontab -l 2>/dev/null | grep -q launcher.sh; then
   sudo crontab -l | { grep -v launcher.sh || true; } | sudo crontab -
@@ -64,7 +89,9 @@ for template in "$repo_dir"/systemd/*.service; do
     | sudo tee "/etc/systemd/system/$(basename "$template")" >/dev/null
 done
 sudo systemctl daemon-reload
-sudo systemctl enable infrared-capture.service infrared-ui.service
+sudo systemctl enable infrared-capture.service infrared-ui.service infrared-splash.service
+# The boot splash's frame, drawn by the screen's own code so that it follows it.
+sudo env PYTHONPATH="$repo_dir" python3 -B -m infrared_camera.boot_splash save
 
 if $reboot_needed; then
   echo "Set up. Reboot to apply the camera, SPI, memory and boot settings: sudo reboot"
