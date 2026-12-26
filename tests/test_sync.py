@@ -12,6 +12,7 @@ from tests.fake_google import CREDENTIALS, start_fake_google
 SETTLE_TIMEOUT = 10.0  # s for a check or upload to end
 FINISHED_FILES = {"AIR0001.jpg": b"photo 1", "AIR0002.png": b"photo 2", "AIR0003.mp4": b"video 3", "AIR0005.jpg": b"photo 5"}
 OTHER_FILES = {"AIR0004.h264": b"a recording not yet muxed", "notes.txt": b"notes"}
+NEW_FILE = "AIR0006.jpg"  # taken after an upload
 
 
 def write_bytes(path: str, data: bytes) -> None:
@@ -132,6 +133,29 @@ class SyncTest(unittest.TestCase):
         self.check_and_upload()
 
         self.assertEqual(set(self.google.library), set(FINISHED_FILES))
+
+    def test_puts_every_upload_in_one_album_called_infrared_when_uploading(self) -> None:
+        self.check_and_upload()
+
+        self.assertEqual(list(self.google.albums.values()), [("infrared", set(FINISHED_FILES))])
+
+    def test_puts_later_uploads_in_the_same_album_when_uploading_again_after_a_restart(self) -> None:
+        self.check_and_upload()
+        write_bytes(os.path.join(self.media, NEW_FILE), b"photo 6")
+        self.sync = Sync(self.media, self.credentials)
+
+        self.check_and_upload()
+
+        self.assertEqual(list(self.google.albums.values()), [("infrared", {*FINISHED_FILES, NEW_FILE})])
+
+    def test_makes_another_album_for_later_uploads_when_the_album_was_deleted(self) -> None:
+        self.check_and_upload()
+        self.google.albums.clear()
+        write_bytes(os.path.join(self.media, NEW_FILE), b"photo 6")
+
+        self.check_and_upload()
+
+        self.assertEqual(list(self.google.albums.values()), [("infrared", {NEW_FILE})])
 
 
 if __name__ == "__main__":

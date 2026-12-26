@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import http.server
+import itertools
 import json
 import threading
 import time
@@ -23,7 +24,7 @@ def start_fake_google(test: unittest.TestCase) -> "FakeGoogle":
     google = FakeGoogle()
     test.addCleanup(google.close)
     for name, path in (("TOKEN_URL", "/token"), ("_UPLOAD_URL", "/v1/uploads"),
-                       ("_CREATE_URL", "/v1/mediaItems:batchCreate")):
+                       ("_CREATE_URL", "/v1/mediaItems:batchCreate"), ("_ALBUMS_URL", "/v1/albums")):
         patcher = mock.patch.object(google_photos, name, google.url + path)
         patcher.start()
         test.addCleanup(patcher.stop)
@@ -32,10 +33,11 @@ def start_fake_google(test: unittest.TestCase) -> "FakeGoogle":
 
 class FakeGoogle:
     """Gives access tokens for REFRESH_TOKEN, or for an authorization code, takes uploads made with them,
-    and keeps the media items created from them."""
+    and keeps the media items created from them and the albums made to put them in."""
 
     def __init__(self) -> None:
         self.library: Dict[str, bytes] = {}  # file name: bytes, of each media item created
+        self.albums: Dict[str, Tuple[str, Set[str]]] = {}  # album id: (title, file names of the media items in it)
         self.rejected_names: Set[str] = set()  # files whose media items aren't created
         self.upload_status = 200  # the HTTP status uploads are answered with
         self.token_lifetime = 3600.0  # s each access token works for
@@ -43,6 +45,7 @@ class FakeGoogle:
         self.code_challenge = ""
         self._lock = threading.Lock()
         self._uploads: Dict[str, bytes] = {}  # upload token: bytes
+        self._album_numbers = itertools.count()
         self._access_tokens: Dict[str, float] = {}  # access token: time.monotonic() when it expires
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self._server.google = self  # type: ignore[attr-defined]
@@ -85,7 +88,17 @@ class FakeGoogle:
             self._uploads[upload_token] = data
         return 200, upload_token.encode()
 
+    def make_album(self, request: Dict[str, Any]) -> Tuple[int, Any]:
+        title = request["album"]["title"]
+        with self._lock:
+            album_id = "album-%d" % next(self._album_numbers)  # never reused, as a deleted album's id isn't
+            self.albums[album_id] = (title, set())
+        return 200, {"id": album_id, "title": title, "isWriteable": True}
+
     def create(self, request: Dict[str, Any]) -> Tuple[int, Any]:
+        album = self.albums.get(request.get("albumId", ""))
+        if "albumId" in request and album is None:  # as the real one answers, measured
+            return 400, {"error": {"code": 400, "message": "Invalid album ID.", "status": "INVALID_ARGUMENT"}}
         results = []
         for item in request["newMediaItems"]:
             name = item["simpleMediaItem"]["fileName"]
@@ -95,6 +108,8 @@ class FakeGoogle:
                 results.append({"status": {"code": 3, "message": "Failed: There was an error while trying to create this media item."}})
             else:
                 self.library[name] = data
+                if album is not None:
+                    album[1].add(name)
                 results.append({"status": {"message": "Success"}, "mediaItem": {"filename": name}})
         created = all("code" not in result["status"] for result in results)
         return (200 if created else 207), {"newMediaItemResults": results}
@@ -113,6 +128,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._reply(*google.upload(self.headers.get("X-Goog-Upload-Protocol", ""), body))
         elif path == "/v1/mediaItems:batchCreate":
             self._reply(*google.create(json.loads(body)))
+        elif path == "/v1/albums":
+            self._reply(*google.make_album(json.loads(body)))
         else:
             self._reply(404, b"")
 

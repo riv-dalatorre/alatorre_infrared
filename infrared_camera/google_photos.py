@@ -18,9 +18,15 @@ logger = logging.getLogger(__name__)
 CREDENTIALS_PATH = os.path.expanduser("~/.config/infrared-camera/google-photos.json")
 # Uploading to the library, and nothing else: no reading or deleting what is there.
 SCOPE = "https://www.googleapis.com/auth/photoslibrary.appendonly"
+ALBUM_TITLE = "infrared"  # of the album uploads also go into
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 _UPLOAD_URL = "https://photoslibrary.googleapis.com/v1/uploads"
 _CREATE_URL = "https://photoslibrary.googleapis.com/v1/mediaItems:batchCreate"
+_ALBUMS_URL = "https://photoslibrary.googleapis.com/v1/albums"
+# The album's id, beside the credentials file so that authorizing again keeps uploading into the same album.
+_ALBUM_FILE = "google-photos-album"
+# The message batchCreate's HTTP 400 carries for an album id Google doesn't know; measured, as it isn't documented.
+_UNKNOWN_ALBUM = "Invalid album ID."
 _WIFI_STATE = "/sys/class/net/wlan0/operstate"  # "up" while connected to a network
 _CREDENTIAL_KEYS = ("client_id", "client_secret", "refresh_token")
 _MIME_TYPES = {".jpg": "image/jpeg", ".png": "image/png", ".mp4": "video/mp4"}
@@ -59,6 +65,8 @@ class GooglePhotos:
 
     def __init__(self, credentials_path: str) -> None:
         self._credentials_path = credentials_path
+        self._album_path = os.path.join(os.path.dirname(credentials_path), _ALBUM_FILE)
+        self._album_id = ""  # "" until read from _album_path or made
         self._access_token = ""
         self._expires_at = float("-inf")  # time.monotonic() when _access_token stops working
 
@@ -73,7 +81,8 @@ class GooglePhotos:
         self._refresh()
 
     def upload(self, path: str, sent: Callable[[int], None]) -> None:
-        """Adds the photo or video at path to the library, calling sent with how many of its bytes have gone so far.
+        """Adds the photo or video at path to the library and to its ALBUM_TITLE album, which is made when there is
+        none, calling sent with how many of its bytes have gone so far.
 
         Tries again through network failures and Google being busy, for up to _ATTEMPTS tries.
         Raises FileRejected when Google won't take this file, and GooglePhotosError when uploading can't go on.
@@ -100,12 +109,44 @@ class GooglePhotos:
                 "X-Goog-Upload-Protocol": "raw",
             }
             upload_token = self._post_authorized(_UPLOAD_URL, _ReportingReader(file, sent), headers).decode()
+        try:
+            self._create_item(name, upload_token)
+        except _UnknownAlbum as error:  # deleted in Google Photos, or made for another account
+            logger.warning("Making another %s album: %s", ALBUM_TITLE, error)
+            self._make_album()
+            self._create_item(name, upload_token)
+
+    def _create_item(self, name: str, upload_token: str) -> None:
+        """Creates a media item called name in the library and the album from uploaded bytes.
+
+        Raises FileRejected when Google won't, and _UnknownAlbum when it doesn't know the album.
+        """
         item = {"simpleMediaItem": {"fileName": name, "uploadToken": upload_token}}
-        body = json.dumps({"newMediaItems": [item]}).encode()
+        body = json.dumps({"albumId": self._album(), "newMediaItems": [item]}).encode()
         reply = json.loads(self._post_authorized(_CREATE_URL, body, {"Content-Type": "application/json"}))
         status = reply["newMediaItemResults"][0]["status"]
         if status.get("code", 0):
             raise FileRejected("media item not created: %s" % status)
+
+    def _album(self) -> str:
+        """Returns the id of the album uploads go into, making the album when there is none yet."""
+        if not self._album_id:
+            try:
+                with open(self._album_path) as file:
+                    self._album_id = file.read().strip()
+            except FileNotFoundError:
+                pass
+        if not self._album_id:
+            self._make_album()
+        return self._album_id
+
+    def _make_album(self) -> None:
+        """Creates an ALBUM_TITLE album and keeps its id for later uploads, in this run and the next."""
+        body = json.dumps({"album": {"title": ALBUM_TITLE}}).encode()
+        reply = json.loads(self._post_authorized(_ALBUMS_URL, body, {"Content-Type": "application/json"}))
+        self._album_id = reply["id"]
+        _replace_file(self._album_path, self._album_id)
+        logger.info("Made the %s album in Google Photos", ALBUM_TITLE)
 
     def _post_authorized(self, url: str, body: Any, headers: Dict[str, str]) -> bytes:
         """Posts body to a Library API url with the access token, fetching a new one first when it is due."""
@@ -120,6 +161,8 @@ class GooglePhotos:
             if error.status == 429 or error.status >= 500:
                 raise _TransientError(Problem.REFUSED, str(error))
             if error.status == 400:
+                if _error_message(error.body) == _UNKNOWN_ALBUM:
+                    raise _UnknownAlbum(Problem.REFUSED, str(error))
                 raise FileRejected(str(error))
             if error.status == 403:  # such as the Photos Library API not enabled in the client's project
                 raise GooglePhotosError(Problem.SETUP_INVALID, str(error))
@@ -185,6 +228,10 @@ class _TransientError(GooglePhotosError):
     """A failure that may pass: the network, Google being busy, or an access token that stopped working early."""
 
 
+class _UnknownAlbum(GooglePhotosError):
+    """Google doesn't know the album id given, such as after the album was deleted in Google Photos."""
+
+
 class _ReportingReader:
     """A file being sent, which reports how much of it has been read."""
 
@@ -217,6 +264,14 @@ def _post(url: str, body: Any, headers: Dict[str, str]) -> bytes:
     except (OSError, http.client.HTTPException) as error:  # including timeouts and TLS failures
         problem = Problem.OFFLINE if _wifi_connected() else Problem.NO_WIFI
         raise _TransientError(problem, "%s: %s" % (url, error)) from None
+
+
+def _error_message(body: bytes) -> str:
+    """Returns the message in a Library API error reply, or "" when it has none."""
+    try:
+        return json.loads(body)["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return ""
 
 
 def _wifi_connected() -> bool:

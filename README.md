@@ -81,7 +81,9 @@ are waiting: turn to Continue and press to upload them, or press on Back. While 
 shows its progress and the knob does nothing until it ends. If it can't start, or has to stop, it says
 why; press to go back to the menu. Nothing runs for Sync until it is chosen.
 
-Uploads go to the library, not an album, and count against the Google account's storage. They ran at
+Uploads go to the library and to an album called `infrared`, which the first upload makes; if the album
+is deleted, the next upload makes another. Its id is kept in
+`~/.config/infrared-camera/google-photos-album`. Uploads count against the Google account's storage. They ran at
 about 1 MB/s on this camera's Wi-Fi, so 3 GB takes about 50 minutes. Each file uploaded is listed in
 `~/DCIM/.google-photos-uploaded`; delete that file to upload everything again. A file Google rejects
 stays waiting, and `logs/ui.log` says why.
