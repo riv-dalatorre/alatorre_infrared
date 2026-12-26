@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import numpy
 from PIL import Image, ImageDraw, ImageFont
@@ -41,6 +41,17 @@ _HISTOGRAM_BINS = 15
 _SLIDE_GAP = 8  # px between photos sliding through the playback box
 _VALUE_ICON = 11  # px
 _MAP_SIZE = (24, 18)  # px of a magnified photo's map
+
+
+@dataclasses.dataclass(frozen=True)
+class _WheelLayout:
+    box: Tuple[int, int, int, int]  # the rows turn through its middle, which marks the chosen one
+    spacing: int  # px between the rows' centres
+    background: Colour  # round the box, where the rows scroll out of sight
+
+
+_EDITOR_WHEEL = _WheelLayout((22, 16, 138, _HEIGHT), 21, BLACK)
+_PREVIEW_WHEEL = _WheelLayout((_PANEL_LEFT + 2, 13, _WIDTH - 2, 55), 14, PANEL)  # in the panel beside the preview
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -194,12 +205,12 @@ class Screen:
         if view.preview:
             self._paste_frame(image, view.frame)
             _draw_panel(image)
-            self._draw_wheel(image, view, (_PANEL_LEFT + 2, 13, _WIDTH - 2, 55), "body", 14, PANEL)
+            self._draw_values(image, view, _PREVIEW_WHEEL, "body")
             self._draw_text(image, view.title, "body", (_PANEL_CENTRE, 1), WHITE, "centre")
             if view.frame is not None:
                 self._draw_histogram(image, view.frame, (_PANEL_TEXT_LEFT, 58, _PANEL_TEXT_RIGHT, 78))
         else:
-            self._draw_wheel(image, view, (22, 16, 138, _HEIGHT), "value", 21, BLACK)
+            self._draw_values(image, view, _EDITOR_WHEEL, "value")
             self._paste_icon(image, view.icon, 14, (11, 9), view.accent)
             self._draw_text(image, view.title, "label", (22, 2), WHITE)
         _draw_hold(image, view.hold)
@@ -364,33 +375,41 @@ class Screen:
         image.paste(BLACK, (4, top), backdrop)
         self._paste_mask(image, mask, (10, top + 1), _scale(WHITE, fade))
 
-    def _draw_wheel(self, image: Image.Image, view: EditorView, box: Tuple[int, int, int, int], font: str,
-                    spacing: int, background: Colour) -> None:
-        """Draws the values on a wheel turning through the middle of box, which marks the centre value."""
-        left, top, right, bottom = box
-        middle = (top + bottom) // 2
-        band_height = spacing + 2
-        band = (left, middle - band_height // 2)
-        self._paste_mask(image, icons.rounded_rectangle(right - left, band_height, 5), band, _scale(view.accent, 0.28))
-        self._paste_mask(image, icons.rounded_rectangle(right - left, band_height, 5, line=1), band, view.accent)
+    def _draw_values(self, image: Image.Image, view: EditorView, layout: _WheelLayout, font: str) -> None:
+        """Draws view's values centred on a wheel."""
         text_height = self._text("0", font).size[1]
-        first = max(0, math.floor(view.position) - 3)
-        for index in range(first, min(len(view.values), first + 7)):
-            offset = index - view.position
-            y = round(middle + offset * spacing - text_height / 2 - 1)
-            if y < top - text_height or y > bottom:
-                continue
-            distance = abs(offset)
-            colour = _mix(view.accent, GREY, distance) if distance < 1 else _mix(GREY, DIM, min(1.0, distance - 1))
-            self._draw_text(image, view.values[index], font, ((left + right) // 2, y), colour, "centre")
-        # The wheel's values scroll under the area round it rather than over it.
-        image.paste(background, (left, 0, right, top))
-        image.paste(background, (left, bottom, right, _HEIGHT))
+        centre_x = (layout.box[0] + layout.box[2]) // 2
+
+        def draw_value(index: int, centre_y: float, colour: Colour) -> None:
+            self._draw_text(image, view.values[index], font, (centre_x, round(centre_y - text_height / 2 - 1)), colour,
+                            "centre")
+
+        self._draw_wheel(image, layout, len(view.values), view.position, view.accent, draw_value)
+
+    def _draw_wheel(self, image: Image.Image, layout: _WheelLayout, count: int, position: float, accent: Colour,
+                    draw_row: Callable[[int, float, Colour], None]) -> None:
+        """Draws count rows on a wheel turning through the middle of layout's box, which marks the row at position,
+        an index that is fractional while the wheel turns. draw_row(index, centre_y, colour) draws one row."""
+        left, top, right, bottom = layout.box
+        middle = (top + bottom) // 2
+        band_height = layout.spacing + 2
+        band = (left, middle - band_height // 2)
+        self._paste_mask(image, icons.rounded_rectangle(right - left, band_height, 5), band, _scale(accent, 0.28))
+        self._paste_mask(image, icons.rounded_rectangle(right - left, band_height, 5, line=1), band, accent)
+        first = max(0, math.floor(position) - 3)
+        for index in range(first, min(count, first + 7)):
+            offset = index - position
+            centre_y = middle + offset * layout.spacing
+            if top - layout.spacing <= centre_y <= bottom + layout.spacing:
+                draw_row(index, centre_y, _wheel_colour(accent, abs(offset)))
+        # The wheel's rows scroll under the area round it rather than over it.
+        image.paste(layout.background, (left, 0, right, top))
+        image.paste(layout.background, (left, bottom, right, _HEIGHT))
         arrows_x = right + 10 if right + 10 < _WIDTH else None
         if arrows_x is not None:
-            nearest = round(view.position)
+            nearest = round(position)
             up_colour = GREY if nearest > 0 else DIM
-            down_colour = GREY if nearest < len(view.values) - 1 else DIM
+            down_colour = GREY if nearest < count - 1 else DIM
             self._paste_icon(image, "up", 12, (arrows_x, middle - 12), up_colour)
             self._paste_icon(image, "down", 12, (arrows_x, middle + 12), down_colour)
 
@@ -530,6 +549,11 @@ def _tint(image: Image.Image, box: Tuple[int, int, int, int], colour: Colour, st
     """Blends colour over box, strength 0 leaving it as it is and 1 covering it."""
     left, top, right, bottom = box
     image.paste(colour, box, Image.new("L", (right - left, bottom - top), round(255 * strength)))
+
+
+def _wheel_colour(accent: Colour, distance: float) -> Colour:
+    """The colour of a row on a wheel distance rows from its centre: accent there, fading to grey and then dim."""
+    return _mix(accent, GREY, distance) if distance < 1 else _mix(GREY, DIM, min(1.0, distance - 1))
 
 
 def _mix(start: Colour, end: Colour, amount: float) -> Colour:
