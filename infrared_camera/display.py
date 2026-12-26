@@ -8,9 +8,7 @@ import RPi.GPIO as GPIO
 import ST7735
 from PIL import Image, ImageChops
 
-DC_PIN = 9
-BACKLIGHT_PIN = 19
-SPI_SPEED_HZ = 10000000
+from .lcd import BACKLIGHT_PIN, DC_PIN, SPI_CS, SPI_PORT, SPI_SPEED_HZ
 
 
 class Display:
@@ -25,8 +23,8 @@ class Display:
 
     def __init__(self) -> None:
         self._lcd = ST7735.ST7735(
-            port=0,
-            cs=ST7735.BG_SPI_CS_FRONT,
+            port=SPI_PORT,
+            cs=SPI_CS,
             dc=DC_PIN,
             backlight=BACKLIGHT_PIN,
             spi_speed_hz=SPI_SPEED_HZ,
@@ -50,7 +48,12 @@ class Display:
         GPIO.output(DC_PIN, GPIO.HIGH)  # what follows is pixel data, not a command
         # Through the library's SPI device: a whole screen took 23 ms this way on the Pi, and 42 ms
         # through the library's data(), which sends with spidev's full-duplex xfer3.
-        self._lcd._spi.writebytes2(_rgb565(image.crop(box).transpose(Image.ROTATE_90)))
+        self._lcd._spi.writebytes2(panel_pixels(image.crop(box)))
+
+
+def panel_pixels(image: Image.Image) -> bytes:
+    """Packs a landscape RGB image as the panel's pixels: turned into its portrait rows, big-endian 5-6-5."""
+    return _rgb565(image.transpose(Image.ROTATE_90))
 
 
 def _rgb565(image: Image.Image) -> bytes:
