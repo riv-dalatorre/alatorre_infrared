@@ -7,6 +7,8 @@ Before=infrared-ui.service
 
 [Service]
 Type=oneshot
+# Ahead of the rest of early boot, which shares the single core: it took 4.5 s rather than 1.2 s without.
+Nice=-20
 WorkingDirectory=@REPO_DIR@
 # The SPI driver, so the panel's device is there now rather than when udev gets round to loading it.
 ExecStartPre=/sbin/modprobe -a spi_bcm2835 spidev
