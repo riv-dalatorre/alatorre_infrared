@@ -28,6 +28,7 @@ GREEN = (70, 215, 120)
 FLASH_TIME = 0.3  # s the preview flashes after each new photo or recording
 TOAST_TIME = 2.0  # s the newest file's name shows over the preview
 
+_UNSAVED_SHADE = 0.65  # how dark the parts of the preview that aren't saved are shaded, from 0 to 1
 _FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 _BOLD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 _WIDTH, _HEIGHT = Display.WIDTH, Display.HEIGHT
@@ -47,9 +48,11 @@ class ViewfinderView:
     """Everything the viewfinder shows. Times are in seconds."""
 
     frame: Optional[numpy.ndarray]  # latest preview; None before the first
-    video: bool
-    headline: str  # photo size, or the video resolution
-    detail: str  # image format, or the video frame rate
+    icon: str  # the mode's, an icons.icon name
+    headline: str  # photo size, video resolution, or timelapse interval
+    detail: str  # image format, video frame rate, or timelapse resolution
+    # width / height of the middle band of frame that is saved, the rest shaded; None when all of it is
+    saved_aspect: Optional[float]
     iso: Optional[str]  # None while automatic
     shutter: Optional[str]  # None while automatic
     ir_balance: bool
@@ -57,6 +60,7 @@ class ViewfinderView:
     free: str  # free storage
     write_failed: bool
     recording: Optional[float]  # time recorded so far; None when not recording
+    frames: Optional[int]  # timelapse frames taken, shown in place of the time recorded; None for a video
     exposing: Optional[float]  # time into a long exposure; None when none is under way
     notice: str  # error to show; "" for none
     last_capture: str  # newest file's name; "" for none
@@ -136,10 +140,15 @@ class Screen:
     def show_viewfinder(self, view: ViewfinderView) -> None:
         image = Image.new("RGB", (_WIDTH, _HEIGHT))
         frame_box = self._paste_frame(image, view.frame)
+        saved_box = _middle_band(frame_box, view.saved_aspect)
+        if saved_box != frame_box:
+            left, top, right, bottom = frame_box
+            _tint(image, (left, top, right, saved_box[1]), BLACK, _UNSAVED_SHADE)
+            _tint(image, (left, saved_box[3], right, bottom), BLACK, _UNSAVED_SHADE)
         if view.since_capture < FLASH_TIME:
-            _tint(image, frame_box, WHITE, 0.75 * (1 - view.since_capture / FLASH_TIME))
+            _tint(image, saved_box, WHITE, 0.75 * (1 - view.since_capture / FLASH_TIME))
         if view.recording is not None:
-            self._draw_recording(image, frame_box, view.recording)
+            self._draw_recording(image, saved_box, view.recording)
         if view.exposing is not None:
             self._draw_exposing(image, view.exposing)
         if view.notice:
@@ -285,9 +294,10 @@ class Screen:
             blink = RED if view.recording % 1 < 0.6 else RED_SHADE
             self._paste_icon(image, "record", 11, header, blink)
             minutes, seconds = divmod(int(view.recording), 60)
-            self._draw_text(image, "%d:%02d" % (minutes, seconds), "body", (_PANEL_TEXT_RIGHT, 3), RED, "right")
+            progress = "%d:%02d" % (minutes, seconds) if view.frames is None else str(view.frames)
+            self._draw_text(image, progress, "body", (_PANEL_TEXT_RIGHT, 3), RED, "right")
         else:
-            self._paste_icon(image, "video" if view.video else "camera", 13, header, WHITE)
+            self._paste_icon(image, view.icon, 13, header, WHITE)
             self._draw_text(image, view.headline, "body", (_PANEL_TEXT_RIGHT, 3), WHITE, "right")
         if view.iso is None and view.shutter is None:
             self._paste_mask(image, icons.rounded_rectangle(46, 20, 5, line=1), (_PANEL_TEXT_LEFT, 21), GREEN)
@@ -504,6 +514,16 @@ def _draw_hold(image: Image.Image, hold: float) -> None:
     """Draws a bar filling along the foot of the screen while a hold on the button goes back."""
     if hold > 0:
         image.paste(ACCENT, (0, _HEIGHT - 2, round(_WIDTH * min(1.0, hold)), _HEIGHT))
+
+
+def _middle_band(box: Tuple[int, int, int, int], aspect: Optional[float]) -> Tuple[int, int, int, int]:
+    """Returns the full-width band across the middle of box whose width / height is aspect; all of box for None."""
+    left, top, right, bottom = box
+    if aspect is None:
+        return box
+    height = round((right - left) / aspect)
+    band_top = top + (bottom - top - height) // 2
+    return left, band_top, right, band_top + height
 
 
 def _tint(image: Image.Image, box: Tuple[int, int, int, int], colour: Colour, strength: float) -> None:

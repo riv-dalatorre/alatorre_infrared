@@ -11,8 +11,9 @@ from typing import Any, Callable, Optional
 from .camera import Camera, CameraError
 from .events import Event, EventKind
 from .link import CaptureStatus, Command, UiConnection
-from .settings import PHOTO, Settings, SettingsFile
+from .settings import PHOTO, TIMELAPSE, Settings, SettingsFile
 from .storage import MediaStore, media_name, stream_path
+from .timelapse import EncoderError, TimelapseEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -24,11 +25,12 @@ _EXTENSIONS = {"jpeg": "jpg", "png": "png"}
 
 
 class CaptureService:
-    """Takes photos and records video when asked, applies settings, and reports its status.
+    """Takes photos, records video and timelapses when asked, applies settings, and reports its status.
 
     The side port's trigger works whenever a plug is in: each closing takes a photo, holding it
-    closed keeps taking photos, and in video mode each closing starts or stops recording. The
-    knob's button does the same when the side port is empty; the user interface reports it.
+    closed keeps taking photos, and in video and timelapse modes each closing starts or stops
+    recording. The knob's button does the same when the side port is empty; the user interface
+    reports it.
     """
 
     def __init__(self, camera: Camera, store: MediaStore, settings_file: SettingsFile, ui: UiConnection) -> None:
@@ -39,8 +41,10 @@ class CaptureService:
         self._port_connected = False
         self._port_trigger_closed = False
         self._button_capture: Optional[str] = None  # file started by the latest button press
-        self._recording_path: Optional[str] = None
+        self._recording_path: Optional[str] = None  # of the video or timelapse under way
         self._recording_since: Optional[float] = None
+        self._timelapse: Optional[TimelapseEncoder] = None  # encoding the recording under way in timelapse mode
+        self._frame_due = 0.0  # time.monotonic() when the timelapse's next frame is due
         self._exposing_since: Optional[float] = None
         self._photo_failed_at = float("-inf")  # time.monotonic() when a photo last failed
         self._last_capture = ""
@@ -57,13 +61,17 @@ class CaptureService:
             self._handle_events(events)
             if self._running and self._port_shooting():
                 self._capture_photo()
+            if self._running and self._timelapse is not None and time.monotonic() >= self._frame_due:
+                self._capture_frame(self._timelapse)
             self._publish_status()
         if self._recording_path is not None:
             self._stop_recording()
 
     def _handle_events(self, events: "queue.SimpleQueue[Event]") -> None:
-        """Waits for an event unless a photo is due, then handles every pending one."""
+        """Waits for an event until a photo or timelapse frame is due, then handles every pending one."""
         timeout = 0 if self._port_shooting() else STATUS_INTERVAL
+        if self._timelapse is not None:
+            timeout = min(timeout, max(0.0, self._frame_due - time.monotonic()))
         try:
             event = events.get(timeout=timeout)
         except queue.Empty:
@@ -130,13 +138,14 @@ class CaptureService:
                 and time.monotonic() - self._photo_failed_at >= PHOTO_RETRY_TIME)
 
     def _trigger(self) -> Optional[str]:
-        """Takes a photo, or starts or stops recording; returns the path of a file it started."""
-        if self._camera.settings.mode == PHOTO:
+        """Takes a photo, or starts or stops recording a video or timelapse; returns the path of a file it started."""
+        mode = self._camera.settings.mode
+        if mode == PHOTO:
             return self._capture_photo()
-        if self._recording_path is None:
-            return self._start_recording()
-        self._stop_recording()
-        return None
+        if self._recording_path is not None:
+            self._stop_recording()
+            return None
+        return self._start_timelapse() if mode == TIMELAPSE else self._start_recording()
 
     def _capture_photo(self) -> Optional[str]:
         settings = self._camera.settings
@@ -164,6 +173,40 @@ class CaptureService:
         finally:
             self._exposing_since = None
 
+    def _start_timelapse(self) -> Optional[str]:
+        path = self._store.new_path("mp4")
+        try:
+            self._timelapse = TimelapseEncoder(stream_path(path))
+        except OSError as error:
+            logger.error("Timelapse failed to start: %s", error)
+            self._show_notice("Video err", NOTICE_TIME)
+            return None
+        self._recording_path = path
+        self._recording_since = self._frame_due = time.monotonic()
+        self._last_capture = media_name(path)
+        logger.info("Timelapse %s, a frame every %g s", path, self._camera.settings.timelapse_interval)
+        return path
+
+    def _capture_frame(self, timelapse: TimelapseEncoder) -> None:
+        """Takes the timelapse's next frame and encodes it, stopping the timelapse if the encoder failed."""
+        started = time.monotonic()
+        # Due an interval after the last, or at once when that has passed, so a late frame never brings a burst.
+        self._frame_due = max(self._frame_due + self._camera.settings.timelapse_interval, started)
+        try:
+            frame = self._expose(self._camera.capture_frame)
+        except CameraError as error:
+            logger.error("Timelapse frame failed: %s", error)
+            self._show_notice("Frame err", NOTICE_TIME)
+            return
+        try:
+            timelapse.add(frame)
+        except EncoderError as error:
+            logger.error("Timelapse %s stopped: %s", self._recording_path, error)
+            self._show_notice("Video err", NOTICE_TIME)
+            self._stop_recording()
+            return
+        self._notice_until = 0.0
+
     def _start_recording(self) -> Optional[str]:
         path = self._store.new_path("mp4")
         try:
@@ -179,11 +222,13 @@ class CaptureService:
         return path
 
     def _stop_recording(self) -> None:
+        """Stops the video or timelapse under way and queues muxing it, or drops it if it has no frame."""
         path, self._recording_path = self._recording_path, None
+        timelapse, self._timelapse = self._timelapse, None
         self._recording_since = None
         try:
-            has_frames = self._camera.stop_recording()
-        except CameraError as error:
+            has_frames = self._camera.stop_recording() if timelapse is None else timelapse.finish()
+        except (CameraError, EncoderError) as error:
             logger.error("Recording %s failed, keeping what was written: %s", path, error)
             self._show_notice("Video err", NOTICE_TIME)
             self._store.save_video(path)
@@ -235,6 +280,7 @@ class CaptureService:
             settings=self._camera.settings,
             port_connected=self._port_connected,
             recording_since=self._recording_since,
+            timelapse_frames=None if self._timelapse is None else self._timelapse.frames,
             exposing_since=self._exposing_since,
             last_capture=self._last_capture,
             notice=self._notice,

@@ -15,12 +15,15 @@ import picamera.array
 from picamera import mmal
 
 from .fit import fit_size
-from .settings import AUTO, PHOTO, PHOTO_3MP, VIDEO_FPS, Settings
+from .settings import AUTO, PHOTO_3MP, TIMELAPSE_SIZE, VIDEO, VIDEO_FPS, Settings
 
 STILL_RESOLUTION = picamera.PiResolution(4056, 3040)  # 12 MP photos, from the still port
 VIEWFINDER_RESOLUTION = picamera.PiResolution(2028, 1520)  # preview and 3 MP photos, from the video port
 VIEWFINDER_FPS = 10
 VIDEO_RESOLUTION = picamera.PiResolution(1920, 1080)
+# The video port's whole view at the width of timelapse frames, which are cropped from it. Its width and height are
+# multiples of 32 and 16, so picamera pads none of the YUV it captures.
+_TIMELAPSE_VIEW = (TIMELAPSE_SIZE[0], TIMELAPSE_SIZE[0] * 3 // 4)
 _SLOWEST_FPS = Fraction(1000000, max(Settings().choices("shutter_us")))
 _ZOOM_SETTLE = 0.3  # s; a new zoom reaches the sensor a few frames after it is set
 # (width, height, quality) of the EXIF thumbnail in JPEGs; bigger than the screen's photo box, so
@@ -45,9 +48,10 @@ class Camera:
     """Keeps the camera open, streaming preview frames, and takes photos and video per Settings.
 
     Photo mode previews from a 2028x1520 video port at VIEWFINDER_FPS and takes 12 MP photos from
-    the still port (~0.9 s) or 3 MP photos from the video port (~0.15 s). Video mode records
-    1080p at VIDEO_FPS. The image is monochrome; Settings.ir_balance chooses greyworld white balance
-    or none, as the original software had.
+    the still port (~0.9 s) or 3 MP photos from the video port (~0.15 s). Timelapse mode is photo
+    mode's camera, taking TIMELAPSE_SIZE frames from the video port. Video mode records 1080p at
+    VIDEO_FPS. The image is monochrome; Settings.ir_balance chooses greyworld white balance or none,
+    as the original software had.
     """
 
     def __init__(
@@ -73,9 +77,12 @@ class Camera:
         return self._settings
 
     def apply(self, settings: Settings) -> None:
-        """Switches to settings. Changing mode reopens the camera (about a second); stop recording first."""
+        """Switches to settings; stop recording first.
+
+        Changing to or from video mode reopens the camera, which takes about a second.
+        """
         previous, self._settings = self._settings, settings
-        if settings.mode != previous.mode:
+        if (settings.mode == VIDEO) != (previous.mode == VIDEO):
             self._picamera.close()
             self._open()
         elif settings.ir_balance != previous.ir_balance:
@@ -100,6 +107,19 @@ class Camera:
             except picamera.PiCameraError as error:
                 raise CameraError(str(error)) from error
         return stream.getvalue()
+
+    def capture_frame(self) -> bytes:
+        """Takes a timelapse frame with the current settings and returns it as TIMELAPSE_SIZE raw YUV 4:2:0 (I420).
+
+        Blocks for the exposure. Frames are never zoomed, even while the zoom is on. Photo and timelapse modes only.
+        """
+        stream = io.BytesIO()
+        with self._unzoomed():
+            try:
+                self._picamera.capture(stream, format="yuv", use_video_port=True, resize=_TIMELAPSE_VIEW)
+            except picamera.PiCameraError as error:
+                raise CameraError(str(error)) from error
+        return _middle_rows(stream.getvalue(), _TIMELAPSE_VIEW, TIMELAPSE_SIZE[1])
 
     def start_recording(self, path: str) -> None:
         """Starts recording video without audio into a raw H.264 file at path. Video mode only."""
@@ -160,10 +180,10 @@ class Camera:
                 self.set_zoom(zoom)
 
     def _open(self) -> None:
-        if self._settings.mode == PHOTO:
-            camera = _SplitResolutionCamera(resolution=VIEWFINDER_RESOLUTION, framerate=VIEWFINDER_FPS)
-        else:
+        if self._settings.mode == VIDEO:
             camera = picamera.PiCamera(resolution=VIDEO_RESOLUTION, framerate=VIDEO_FPS)
+        else:
+            camera = _SplitResolutionCamera(resolution=VIEWFINDER_RESOLUTION, framerate=VIEWFINDER_FPS)
         camera.color_effects = (128, 128)
         # The GPU applies it to the preview, photos and video alike, so photos take no longer.
         camera.contrast = _isp_contrast(self._settings.contrast)
@@ -176,7 +196,7 @@ class Camera:
     def _start_preview(self) -> None:
         if not self._preview_on:
             return
-        resolution = VIEWFINDER_RESOLUTION if self._settings.mode == PHOTO else VIDEO_RESOLUTION
+        resolution = VIDEO_RESOLUTION if self._settings.mode == VIDEO else VIEWFINDER_RESOLUTION
         size = fit_size(resolution, self._preview_box)
         self._picamera.start_recording(
             _PreviewOutput(self._picamera, size, self._on_preview),
@@ -191,12 +211,12 @@ class Camera:
 
     def _apply_exposure(self) -> None:
         shutter_us = self._settings.shutter_us
-        if self._settings.mode == PHOTO:
+        if self._settings.mode != VIDEO:
             self._allow_long_frames(shutter_us > 1000000 // VIEWFINDER_FPS)
             # A long-exposure photo waits for the preview's frame to end, then takes its own: measured 14 s for
             # a 5 s exposure and 186 s for a 60 s one. picamera gives up on any photo after its CAPTURE_TIMEOUT,
-            # 60 s. Only photo mode takes photos, and only its camera class can change this: PiCamera's
-            # __slots__ make it read-only on a plain PiCamera.
+            # 60 s. Only photo mode's camera takes photos and frames, and only its class can change this:
+            # PiCamera's __slots__ make it read-only on a plain PiCamera.
             self._picamera.CAPTURE_TIMEOUT = max(picamera.PiCamera.CAPTURE_TIMEOUT, 4 * shutter_us / 1000000 + 10)
         self._picamera.shutter_speed = shutter_us
         # ISO 100 is unity gain; ISO 1600 reaches the sensor's 16x analog ceiling. Gains of 0 hand
@@ -239,6 +259,16 @@ class Camera:
             mmal.MMAL_RATIONAL_T(value.numerator, value.denominator),
         )
         picamera.exc.mmal_check(status, prefix="Failed to set gain")
+
+
+def _middle_rows(frame: bytes, size: Tuple[int, int], rows: int) -> bytes:
+    """Crops an I420 frame of size (width, height) to its middle rows, an even number, keeping its whole width."""
+    width, height = size
+    pixels = numpy.frombuffer(frame, numpy.uint8)
+    luma = pixels[:width * height].reshape(height, width)
+    chroma = pixels[width * height:].reshape(2, height // 2, width // 2)  # U, then V, at half the size
+    top = (height - rows) // 2 // 2 * 2  # even, so that the chroma rows line up with the luma rows they cover
+    return luma[top:top + rows].tobytes() + chroma[:, top // 2:(top + rows) // 2].tobytes()
 
 
 def _isp_contrast(contrast: int) -> int:

@@ -12,12 +12,14 @@ logger = logging.getLogger(__name__)
 AUTO = 0
 PHOTO = "photo"
 VIDEO = "video"
+TIMELAPSE = "timelapse"  # frames taken timelapse_interval apart, with photo mode's camera, played as a video
 PHOTO_12MP = "12MP"
 PHOTO_3MP = "3MP"
-VIDEO_FPS = 30  # video mode's fixed frame rate, which caps its exposure time at one frame
+VIDEO_FPS = 30  # video mode's fixed frame rate, which caps its exposure time at one frame; timelapses play at it too
+TIMELAPSE_SIZE = (1920, 1080)  # timelapse frames: the middle 16:9 band of the camera's 4:3 view
 
 _CHOICES = {
-    "mode": (PHOTO, VIDEO),
+    "mode": (PHOTO, VIDEO, TIMELAPSE),
     "iso": (AUTO, 100, 200, 320, 400, 500, 640, 800, 1600),
     "shutter_us": (
         AUTO, 500, 1000, 2000, 4000, 8000, 16667, 33333, 66666, 125000, 250000, 500000,
@@ -28,6 +30,7 @@ _CHOICES = {
     "photo_size": (PHOTO_12MP, PHOTO_3MP),
     "image_format": ("jpeg", "png"),
     "ir_balance": (False, True),
+    "timelapse_interval": (0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600),
 }
 
 
@@ -46,6 +49,8 @@ class Settings:
     # Scale green and blue to red's level, undoing the Bayer filter's infrared attenuation;
     # False leaves every channel's gain at 1.
     ir_balance: bool = True
+    # s from the start of one timelapse frame to the next; a frame that takes longer is followed at once.
+    timelapse_interval: float = 5
 
     def choices(self, name: str) -> Tuple[Any, ...]:
         """Returns the values setting `name` can take alongside the other current settings."""

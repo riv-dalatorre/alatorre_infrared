@@ -41,7 +41,8 @@ class SettingsFileTest(unittest.TestCase):
 
     def test_loads_the_settings_it_saved(self) -> None:
         settings = Settings(
-            mode=VIDEO, iso=400, shutter_us=8000, photo_size="3MP", image_format="png", ir_balance=False)
+            mode=VIDEO, iso=400, shutter_us=8000, photo_size="3MP", image_format="png", ir_balance=False,
+            timelapse_interval=30)
 
         SettingsFile(self.path).save(settings)
 

@@ -34,7 +34,8 @@ _RECONNECT_INTERVAL = 0.5  # s
 class Command(enum.Enum):
     """Requests from the user interface; COMMAND events carry (Command, argument)."""
 
-    # The knob's button worked the shutter in the viewfinder: pressed in photo mode, released in video mode.
+    # The knob's button worked the shutter in the viewfinder: pressed in photo mode, released in video and
+    # timelapse modes.
     SHUTTER_BUTTON = enum.auto()
     UNDO_BUTTON = enum.auto()  # that press went on to open the menu, so any file it started is unwanted
     APPLY_SETTINGS = enum.auto()  # argument: the Settings to switch to
@@ -52,7 +53,8 @@ class CaptureStatus:
 
     settings: Settings
     port_connected: bool
-    recording_since: Optional[float]  # time.monotonic() when recording started; None when not recording
+    recording_since: Optional[float]  # time.monotonic() when a video or timelapse started; None when not recording
+    timelapse_frames: Optional[int]  # frames taken so far by the timelapse under way; None when none is
     exposing_since: Optional[float]  # time.monotonic() when a long exposure started; None otherwise
     last_capture: str  # name of the newest photo or video; "" before the first or after a discard
     notice: str  # message to show until notice_until (time.monotonic()), such as an error

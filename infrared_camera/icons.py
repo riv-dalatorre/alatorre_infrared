@@ -140,6 +140,15 @@ def _video(pen: _Pen) -> None:
     pen.polygon([(17, 12.5), (22.5, 8.5), (22.5, 16.5)])
 
 
+def _timelapse(pen: _Pen) -> None:
+    """A stopwatch."""
+    pen.ring((12, 13.5), 8.5, 2)
+    pen.rectangle((9.5, 1.5, 14.5, 3.6), radius=0.8)
+    pen.line([(12, 3.5), (12, 5)], 1.8)
+    pen.line([(12, 13.5), (12, 8.5)], 1.8)
+    pen.line([(12, 13.5), (15.5, 15.5)], 1.8)
+
+
 def _iso(pen: _Pen) -> None:
     pen.frame((1.5, 5, 22.5, 19), radius=3, width=1.8)
     pen.text((12, 12), "ISO", 8)
@@ -304,6 +313,7 @@ def _hold(pen: _Pen) -> None:
 _DRAWINGS: Dict[str, Callable[[_Pen], None]] = {
     "camera": _camera,
     "video": _video,
+    "timelapse": _timelapse,
     "iso": _iso,
     "shutter": _shutter,
     "size": _size,

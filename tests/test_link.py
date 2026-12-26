@@ -13,7 +13,8 @@ from infrared_camera.settings import Settings
 
 WAIT_TIMEOUT = 10.0  # s for a message to arrive
 STATUS = CaptureStatus(
-    settings=Settings(), port_connected=False, recording_since=None, exposing_since=None, last_capture="AIR0001",
+    settings=Settings(), port_connected=False, recording_since=None, timelapse_frames=None, exposing_since=None,
+    last_capture="AIR0001",
     notice="", notice_until=0.0, free_bytes=10 ** 9, write_failed=False, power_off_failures=0,
 )
 

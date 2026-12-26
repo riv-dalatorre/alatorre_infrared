@@ -5,7 +5,7 @@ ST7735 LCD, a push-button rotary encoder and a side port for a remote (tongue) s
 
 Two services start at boot:
 
-- `infrared-capture` owns the camera and side port, takes photos and video, and saves them to `~/DCIM`.
+- `infrared-capture` owns the camera and side port, takes photos, video and timelapses, and saves them to `~/DCIM`.
 - `infrared-ui` draws the screen and reads the knob. It talks to the capture service over a Unix socket.
 
 ## Install
@@ -29,14 +29,20 @@ To update: `git pull && ./setup.sh`.
 | Action | Result |
 | --- | --- |
 | Press | Photo |
-| Press and release in video mode | Start/stop recording |
+| Press and release in video or timelapse mode | Start/stop recording |
 | Hold, turn about 90° and release | Open the menu (a photo that press took is discarded) |
 | In the menu: turn | Move between items |
 | In the menu: press | Open or edit the item; press again to finish editing |
 | In the menu: hold 1 s and release | Go back: from editing to the list, from Settings to the main menu, from the main menu to the viewfinder |
 
 The main menu has Focus, Playback, Settings, Sync, Power off and Exit. Settings has Mode, ISO, Shutter,
-Contrast, Format and Photo size (photo mode only), IR balance, Delete all and Back.
+Contrast, Format and Photo size (photo mode only), Interval (timelapse mode only), IR balance, Delete
+all and Back.
+
+Mode is Photo, Video or Timelapse. A timelapse takes a frame every Interval (0.5 s to 10 min) with
+the photo settings, so long exposures work, and saves them as a 1080p video played at 30 fps. The
+preview shades the top and bottom that a timelapse frame leaves out, and while recording the panel
+shows the frames taken.
 
 ISO, Shutter and Contrast are edited beside the preview and its histogram. Contrast spreads the levels
 about mid-grey, in steps of 10: -100 is flat grey, -50 half the spread, 0 as the camera makes it and
@@ -63,13 +69,13 @@ whether to delete the file shown: turn to Yes and press to delete it, or press o
 Videos don't play while recording, and a photo or recording from the side port closes playback.
 
 With a switch plugged into the side port, the switch is the trigger and the knob's press is not:
-each closing takes a photo, holding it closed keeps taking photos, and in video mode each closing
-starts or stops recording.
+each closing takes a photo, holding it closed keeps taking photos, and in video or timelapse mode
+each closing starts or stops recording.
 
-Photos are `AIR####.jpg` (or `.png`), 12 MP or 3 MP. Videos are `AIR####.mp4`, 1080p30 without
-sound. A recording is written as `AIR####.h264` and turned into the `.mp4` a few seconds after it
-stops; if the power goes before that, the `.h264` stays and plays in VLC, or converts with
-`ffmpeg -r 30 -i AIR0001.h264 -c copy AIR0001.mp4`.
+Photos are `AIR####.jpg` (or `.png`), 12 MP or 3 MP. Videos and timelapses are `AIR####.mp4`,
+1080p30 without sound. A recording is written as `AIR####.h264` and turned into the `.mp4` a few
+seconds after it stops; if the power goes before that, the `.h264` stays and plays in VLC, or
+converts with `ffmpeg -r 30 -i AIR0001.h264 -c copy AIR0001.mp4`.
 
 Settings persist in `~/.config/infrared-camera/settings.json`.
 

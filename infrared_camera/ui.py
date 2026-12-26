@@ -18,7 +18,7 @@ from .google_photos import Problem
 from .link import CaptureConnection, CaptureStatus, Command
 from .playback import Playback
 from .screen import ACCENT, GREEN, RED, TOAST_TIME, Colour, EditorView, MenuEntry, Screen, ViewfinderView
-from .settings import AUTO, VIDEO, VIDEO_FPS, Settings
+from .settings import AUTO, PHOTO, TIMELAPSE, TIMELAPSE_SIZE, VIDEO, VIDEO_FPS, Settings
 from .storage import MEDIA_DIR, media_name
 from .sync import Sync, SyncPhase, SyncStatus
 
@@ -93,6 +93,10 @@ def _ir_balance_label(ir_balance: bool) -> str:
     return "Auto" if ir_balance else "Off"
 
 
+def _interval_label(seconds: float) -> str:
+    return "%gs" % seconds if seconds < 60 else "%dm" % (seconds // 60)
+
+
 _FORMAT_LABELS = {"jpeg": "JPG", "png": "PNG"}
 _ISO = _Choice("ISO", "iso", "iso", _iso_label)
 _SHUTTER = _Choice("Shutter", "shutter", "shutter_us", _shutter_label)
@@ -101,6 +105,7 @@ _MODE = _Choice("Mode", "camera", "mode", str.capitalize)
 _SIZE = _Choice("Photo size", "size", "photo_size", str)
 _FORMAT = _Choice("Format", "format", "image_format", _FORMAT_LABELS.__getitem__)
 _IR_BALANCE = _Choice("IR balance", "balance", "ir_balance", _ir_balance_label)
+_INTERVAL = _Choice("Interval", "timelapse", "timelapse_interval", _interval_label)
 _FOCUS = _Action("Focus", "focus")
 _PLAYBACK = _Action("Playback", "play")
 _SETTINGS = _Action("Settings", "settings")
@@ -128,7 +133,7 @@ class Ui:
     """Runs the screen and the knob until a QUIT event.
 
     In the viewfinder the button works the shutter: the capture service takes a photo on the press,
-    or starts or stops recording on the release, unless the side port has a plug in. Holding the
+    or starts or stops recording a video or timelapse on the release, unless the side port has a plug in. Holding the
     button, turning the knob and letting go opens the menu instead, discarding any photo that press took.
     Holding goes back a step: from editing a setting to its menu, from the settings to the main menu, and
     from the main menu or Focus to the viewfinder. Playback, from the menu, browses the photos and videos
@@ -246,7 +251,7 @@ class Ui:
             self._press_turns = 0
             # Photos are taken on the press, as soon as possible. Recording waits for the release,
             # so a press that goes on to open the menu never starts one.
-            self._press_shutter = self._view is _View.VIEWFINDER and self._settings().mode != VIDEO
+            self._press_shutter = self._view is _View.VIEWFINDER and self._settings().mode == PHOTO
             if self._press_shutter:
                 self._capture.send(Command.SHUTTER_BUTTON)
             return
@@ -280,7 +285,7 @@ class Ui:
             if self._press_shutter:
                 self._capture.send(Command.UNDO_BUTTON)
             self._open_menu(_Menu.MAIN, now)
-        elif self._press_turns == 0 and self._settings().mode == VIDEO:
+        elif self._press_turns == 0 and self._settings().mode != PHOTO:
             # A shorter turn is a menu gesture given up on, not a shutter press.
             self._capture.send(Command.SHUTTER_BUTTON)
 
@@ -434,8 +439,11 @@ class Ui:
         if self._menu is _Menu.MAIN:
             return [_FOCUS, _PLAYBACK, _SETTINGS, _SYNC, _POWER_OFF, _EXIT]
         items: List[_MenuItem] = [_MODE, _ISO, _SHUTTER, _CONTRAST]
-        if self._settings().mode != VIDEO:
+        mode = self._settings().mode
+        if mode == PHOTO:
             items += [_FORMAT, _SIZE]
+        elif mode == TIMELAPSE:
+            items.append(_INTERVAL)
         return items + [_IR_BALANCE, _DELETE_ALL, _BACK]
 
     def _menu_scroll(self) -> Tween:
@@ -519,12 +527,14 @@ class Ui:
     def _viewfinder_view(self, now: float) -> ViewfinderView:
         status = self._status
         settings = self._settings()
-        video = settings.mode == VIDEO
+        icon, headline, detail = _mode_summary(settings)
         return ViewfinderView(
             frame=self._frame,
-            video=video,
-            headline="1080p" if video else settings.photo_size,
-            detail="%d fps" % VIDEO_FPS if video else _FORMAT_LABELS[settings.image_format],
+            icon=icon,
+            headline=headline,
+            detail=detail,
+            # The preview shows the whole 4:3 view, of which timelapse frames keep the middle.
+            saved_aspect=TIMELAPSE_SIZE[0] / TIMELAPSE_SIZE[1] if settings.mode == TIMELAPSE else None,
             iso=None if settings.iso == AUTO else str(settings.iso),
             shutter=None if settings.shutter_us == AUTO else _shutter_label(settings.shutter_us),
             ir_balance=settings.ir_balance,
@@ -532,6 +542,7 @@ class Ui:
             free=_size_label(status.free_bytes),
             write_failed=status.write_failed,
             recording=None if status.recording_since is None else now - status.recording_since,
+            frames=status.timelapse_frames,
             exposing=None if status.exposing_since is None else now - status.exposing_since,
             notice=status.notice if now < status.notice_until else "",
             last_capture=status.last_capture,
@@ -615,6 +626,15 @@ class Ui:
         if self._press_time is None:
             return 0.0
         return min(1.0, self._press_turns / GESTURE_DETENTS)
+
+
+def _mode_summary(settings: Settings) -> Tuple[str, str, str]:
+    """Returns what the viewfinder says of the mode: its icon, a headline and a detail."""
+    if settings.mode == VIDEO:
+        return "video", "1080p", "%d fps" % VIDEO_FPS
+    if settings.mode == TIMELAPSE:
+        return "timelapse", _interval_label(settings.timelapse_interval), "%dp" % TIMELAPSE_SIZE[1]
+    return "camera", settings.photo_size, _FORMAT_LABELS[settings.image_format]
 
 
 def _sync_result(status: SyncStatus) -> Tuple[List[str], Colour]:

@@ -1,3 +1,4 @@
+import dataclasses
 import importlib.util
 import queue
 import threading
@@ -9,7 +10,7 @@ from unittest import mock
 from infrared_camera.events import Event, EventKind
 from infrared_camera.google_photos import Problem
 from infrared_camera.link import CaptureStatus, Command
-from infrared_camera.settings import Settings
+from infrared_camera.settings import TIMELAPSE, Settings
 from infrared_camera.sync import SyncPhase, SyncStatus
 
 if importlib.util.find_spec("RPi") is None:
@@ -18,15 +19,18 @@ from infrared_camera import ui  # noqa: E402  (imports RPi.GPIO)
 from infrared_camera.ui import GESTURE_DETENTS, Ui  # noqa: E402
 
 STATUS = CaptureStatus(
-    settings=Settings(), port_connected=False, recording_since=None, exposing_since=None, last_capture="",
+    settings=Settings(), port_connected=False, recording_since=None, timelapse_frames=None, exposing_since=None,
+    last_capture="",
     notice="", notice_until=0.0, free_bytes=10 ** 9, write_failed=False, power_off_failures=0,
 )
+TIMELAPSE_STATUS = dataclasses.replace(STATUS, settings=Settings(mode=TIMELAPSE))
 HOLD = 0.1  # s, patched in as ui.HOLD_TO_GO_BACK
 SETTLE = 0.3  # s past a hold or timeout before the user interface is checked
 # Turns from the main menu's first item, Focus, to two of its items; and from the settings' first item, Mode, to two of its.
 TO_SETTINGS = 2
 TO_SYNC = 3
 TO_CONTRAST = 3
+TO_INTERVAL = 4  # in timelapse mode, where it follows Contrast
 TO_DELETE_ALL = -2  # back past Back, the last item
 
 
@@ -185,6 +189,22 @@ class UiTest(unittest.TestCase):
         self.run_ui_holding([*open_menu(), turn(TO_SYNC), *press()])
 
         self.assertEqual(self.screen.showing, ("message", "Syncing"))
+
+    def test_works_no_shutter_on_the_press_in_timelapse_mode(self) -> None:
+        self.run_ui([Event(EventKind.STATUS, TIMELAPSE_STATUS), Event(EventKind.BUTTON, True)])
+
+        self.assertNotIn((Command.SHUTTER_BUTTON, None), self.capture.sent)
+
+    def test_works_the_shutter_on_the_release_in_timelapse_mode(self) -> None:
+        self.run_ui([Event(EventKind.STATUS, TIMELAPSE_STATUS), *press()])
+
+        self.assertEqual(self.capture.sent[-1], (Command.SHUTTER_BUTTON, None))
+
+    def test_offers_the_interval_in_the_settings_in_timelapse_mode(self) -> None:
+        self.run_ui_settled([Event(EventKind.STATUS, TIMELAPSE_STATUS), *open_menu(), turn(TO_SETTINGS), *press(),
+                             turn(TO_INTERVAL)])
+
+        self.assertEqual(self.screen.showing, ("menu", "Interval"))
 
 
 if __name__ == "__main__":

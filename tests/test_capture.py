@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import queue
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -8,14 +9,16 @@ from typing import Any, Callable, List
 
 from infrared_camera.events import Event, EventKind
 from infrared_camera.link import CaptureStatus, Command
-from infrared_camera.settings import PHOTO, VIDEO, Settings, SettingsFile
+from infrared_camera.settings import PHOTO, TIMELAPSE, TIMELAPSE_SIZE, VIDEO, Settings, SettingsFile
 from infrared_camera.storage import MediaStore
 
 if importlib.util.find_spec("picamera") is None:
     raise unittest.SkipTest("needs picamera, which only the Pi has")
 from infrared_camera.capture import CaptureService  # noqa: E402  (imports picamera)
 
-WAIT_TIMEOUT = 10.0  # s a held trigger is given to take its photos before the service is stopped anyway
+WAIT_TIMEOUT = 10.0  # s a held trigger or a timelapse is given to take its photos before the service is stopped anyway
+GREY_FRAME = bytes([128]) * (TIMELAPSE_SIZE[0] * TIMELAPSE_SIZE[1] * 3 // 2)  # I420
+SHORTEST_INTERVAL = Settings().choices("timelapse_interval")[0]
 
 
 def queued(*events: Event) -> "queue.SimpleQueue[Event]":
@@ -29,14 +32,24 @@ def command(command: Command, argument: Any = None) -> Event:
     return Event(EventKind.COMMAND, (command, argument))
 
 
-class FakeCamera:
-    """Stands in for the camera: logs each call, takes each photo at once, calling on_photo after it,
-    and stops every recording before its first frame."""
+def frames_in(video: str) -> int:
+    """Returns how many frames the MP4 at video holds."""
+    counted = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=nb_frames", "-of", "csv=p=0", video],
+        stdout=subprocess.PIPE, universal_newlines=True, check=True)
+    return int(counted.stdout)
 
-    def __init__(self, settings: Settings, on_photo: Callable[[], None] = lambda: None) -> None:
+
+class FakeCamera:
+    """Stands in for the camera: logs each call, takes each photo and timelapse frame at once, calling
+    on_photo or on_frame after it, and stops every recording before its first frame."""
+
+    def __init__(self, settings: Settings, on_photo: Callable[[], None] = lambda: None,
+                 on_frame: Callable[[], None] = lambda: None) -> None:
         self.settings = settings
         self.calls: List[str] = []
         self._on_photo = on_photo
+        self._on_frame = on_frame
 
     def apply(self, settings: Settings) -> None:
         self.calls.append("apply")
@@ -46,6 +59,11 @@ class FakeCamera:
         self.calls.append("capture_photo")
         self._on_photo()
         return b"photo"
+
+    def capture_frame(self) -> bytes:
+        self.calls.append("capture_frame")
+        self._on_frame()
+        return GREY_FRAME
 
     def start_recording(self, path: str) -> None:
         self.calls.append("start_recording")
@@ -101,6 +119,33 @@ class CaptureServiceTest(unittest.TestCase):
             Event(EventKind.QUIT)))
 
         self.assertEqual(camera.calls, ["start_recording", "stop_recording", "apply"])
+
+    def test_saves_a_video_of_each_frame_taken_when_a_timelapse_is_stopped(self) -> None:
+        frames_taken = 3
+        events = queued(command(Command.SHUTTER_BUTTON))
+
+        def stop_after_frames() -> None:
+            if camera.calls.count("capture_frame") == frames_taken:
+                events.put(command(Command.SHUTTER_BUTTON))
+                events.put(Event(EventKind.QUIT))
+
+        camera = FakeCamera(Settings(mode=TIMELAPSE, timelapse_interval=SHORTEST_INTERVAL), on_frame=stop_after_frames)
+        # Ends the run if the frames stop before frames_taken, so that the test fails rather than hangs.
+        backstop = threading.Timer(WAIT_TIMEOUT, events.put, [Event(EventKind.QUIT)])
+
+        backstop.start()
+        self.run_service(camera, events)
+        backstop.cancel()
+
+        self.assertEqual(frames_in(os.path.join(self.media_dir, "AIR0001.mp4")), frames_taken)
+
+    def test_drops_a_timelapse_when_it_stops_before_its_first_frame(self) -> None:
+        camera = FakeCamera(Settings(mode=TIMELAPSE))
+
+        self.run_service(camera, queued(
+            command(Command.SHUTTER_BUTTON), command(Command.SHUTTER_BUTTON), Event(EventKind.QUIT)))
+
+        self.assertEqual(os.listdir(self.media_dir), [])
 
     def test_keeps_taking_photos_while_the_side_port_trigger_is_held(self) -> None:
         photos_while_held = 3
