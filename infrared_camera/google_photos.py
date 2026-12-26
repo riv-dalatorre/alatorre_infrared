@@ -169,13 +169,7 @@ def request_token(fields: Dict[str, str]) -> Dict[str, Any]:
 def save_credentials(path: str, credentials: Dict[str, str]) -> None:
     """Writes the client ID, client secret and refresh token that GooglePhotos reads, readable only by this user,
     so that a power cut leaves either the old file or the new one."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    temporary = path + ".tmp"
-    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-        json.dump({key: credentials[key] for key in _CREDENTIAL_KEYS}, file, indent=2)
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(temporary, path)
+    _replace_file(path, json.dumps({key: credentials[key] for key in _CREDENTIAL_KEYS}, indent=2))
 
 
 class _HttpError(Exception):
@@ -231,3 +225,14 @@ def _wifi_connected() -> bool:
             return file.read().strip() == "up"
     except OSError:
         return False
+
+
+def _replace_file(path: str, text: str) -> None:
+    """Writes text to path, readable only by this user, so that a power cut leaves either the old file or the new one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".tmp"
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(temporary, path)
